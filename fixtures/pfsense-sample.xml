@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <hostname>pfsense-lab</hostname>
+    <domain>lab.local</domain>
+  </system>
+  <interfaces>
+    <wan>
+      <if>em1</if>
+      <descr>WAN</descr>
+      <enable></enable>
+      <ipaddr>dhcp</ipaddr>
+    </wan>
+    <lan>
+      <if>em0</if>
+      <descr>LAN</descr>
+      <enable></enable>
+      <ipaddr>192.168.1.1</ipaddr>
+      <subnet>24</subnet>
+    </lan>
+  </interfaces>
+  <aliases>
+    <alias>
+      <name>AdminHosts</name>
+      <type>host</type>
+      <address>192.168.1.10 192.168.1.11</address>
+      <descr>Admin workstations</descr>
+    </alias>
+  </aliases>
+  <filter>
+    <rule>
+      <type>pass</type>
+      <interface>lan</interface>
+      <ipprotocol>inet</ipprotocol>
+      <protocol>tcp</protocol>
+      <source><address>AdminHosts</address></source>
+      <destination><any/></destination>
+      <descr>Allow admins out</descr>
+    </rule>
+  </filter>
+</pfsense>
