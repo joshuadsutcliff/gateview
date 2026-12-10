@@ -364,59 +364,67 @@ async fn main() {
     let db = SnapshotDb::open_default().expect("failed to open gateview SQLite database");
     let csrf_token = generate_csrf_token();
 
-    let default_key = format!(
-        "{}/.config/gateview/opnsense-lab-apikey.txt",
-        std::env::var("HOME").unwrap_or_default()
-    );
+    let opnsense_url = std::env::var("GATEVIEW_OPNSENSE_URL").ok();
+    let default_key = std::env::var("GATEVIEW_API_KEY_FILE").unwrap_or_else(|_| {
+        format!(
+            "{}/.config/gateview/opnsense-apikey.txt",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
 
-    // Seed sandbox OPNsense target if fleet table is empty and keyfile exists
-    if db.list_targets().map(|t| t.is_empty()).unwrap_or(false)
-        && std::path::Path::new(&default_key).exists()
-    {
-        let _ = db.insert_target(
-            "Homelab",
-            "R710-Lab",
-            "https://10.0.0.58",
-            &default_key,
-            true,
-            60,
-            "opnsense,sandbox",
-        );
+    // Seed OPNsense target only when GATEVIEW_OPNSENSE_URL is explicitly configured
+    if let Some(ref url) = opnsense_url {
+        if db.list_targets().map(|t| t.is_empty()).unwrap_or(false)
+            && std::path::Path::new(&default_key).exists()
+        {
+            let _ = db.insert_target(
+                "Default",
+                "Primary-Firewall",
+                url,
+                &default_key,
+                false,
+                60,
+                "opnsense",
+            );
+        }
     }
 
-    let initial_snap = if std::path::Path::new(&default_key).exists() {
-        match opnsense_client::load_key_file(&default_key) {
-            Ok((k, s)) => match opnsense_client::fetch_opnsense_snapshot(
-                "https://10.0.0.58",
-                &k,
-                &s,
-                true,
-            )
-            .await
-            {
-                Ok(snap) => {
-                    println!(
-                        "Synced live OPNsense snapshot from https://10.0.0.58 ({} rules)",
-                        snap.rules.len()
-                    );
-                    snap
-                }
-                Err(e) => {
-                    eprintln!("Live OPNsense startup sync skipped ({e}); loading sample fixture");
-                    parse_config_xml(
-                        SAMPLE_XML,
-                        "fixture:opnsense-sample.xml",
-                        &Utc::now().to_rfc3339(),
-                    )
-                    .expect("sample fixture valid")
-                }
-            },
-            Err(_) => parse_config_xml(
+    let initial_snap = if let Some(ref url) = opnsense_url {
+        if std::path::Path::new(&default_key).exists() {
+            match opnsense_client::load_key_file(&default_key) {
+                Ok((k, s)) => match opnsense_client::fetch_opnsense_snapshot(url, &k, &s, false).await {
+                    Ok(snap) => {
+                        println!(
+                            "Synced live OPNsense snapshot from {} ({} rules)",
+                            url,
+                            snap.rules.len()
+                        );
+                        snap
+                    }
+                    Err(e) => {
+                        eprintln!("Live OPNsense startup sync skipped ({e}); loading sample fixture");
+                        parse_config_xml(
+                            SAMPLE_XML,
+                            "fixture:opnsense-sample.xml",
+                            &Utc::now().to_rfc3339(),
+                        )
+                        .expect("sample fixture valid")
+                    }
+                },
+                Err(_) => parse_config_xml(
+                    SAMPLE_XML,
+                    "fixture:opnsense-sample.xml",
+                    &Utc::now().to_rfc3339(),
+                )
+                .expect("sample fixture valid"),
+            }
+        } else {
+            parse_config_xml(
                 SAMPLE_XML,
                 "fixture:opnsense-sample.xml",
                 &Utc::now().to_rfc3339(),
             )
-            .expect("sample fixture valid"),
+            .expect("sample fixture valid")
         }
     } else {
         parse_config_xml(
@@ -1080,14 +1088,38 @@ async fn export_html_report(
             )
         })
         .collect();
+    let matrix = build_zone_matrix(&snap);
+    let matrix_rows_html: String = matrix
+        .cells
+        .iter()
+        .filter(|c| c.status != MatrixStatus::ImplicitDeny)
+        .map(|c| {
+            let ports = if c.ports.is_empty() {
+                "-".to_string()
+            } else {
+                c.ports.join(", ")
+            };
+            format!(
+                "<tr><td><code>{}</code></td><td><code>{}</code></td><td><strong>{:?}</strong></td><td>{}P / {}B</td><td><code>{}</code></td></tr>",
+                html_escape(&c.src_zone),
+                html_escape(&c.dst_zone),
+                c.status,
+                c.pass_rules,
+                c.block_rules,
+                html_escape(&ports)
+            )
+        })
+        .collect();
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><title>Gateview Audit Report — {host}</title>
+<html lang="en"><head><meta charset="UTF-8"><title>Firewall Policy Audit: {host}</title>
 <style>
   body {{ font-family: Inter, -apple-system, sans-serif; color: #0f172a; margin: 32px auto; max-width: 960px; line-height: 1.5; }}
   header {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #0f172a; padding-bottom: 14px; margin-bottom: 22px; }}
   .score {{ font-size: 28px; font-weight: 800; color: {score_col}; }}
+  h2 {{ margin-top: 26px; page-break-after: avoid; break-after: avoid; }}
   table {{ width: 100%; border-collapse: collapse; margin: 12px 0 24px; font-size: 13px; }}
+  tr {{ break-inside: avoid; page-break-inside: avoid; }}
   th, td {{ border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; vertical-align: top; }}
   th {{ background: #f1f5f9; text-transform: uppercase; font-size: 11px; letter-spacing: 0.6px; }}
   .muted {{ color: #475569; font-size: 12px; }}
@@ -1097,22 +1129,25 @@ async fn export_html_report(
   .Medium {{ background: #fef3c7; color: #b45309; }}
   .Low, .Info {{ background: #e0f2fe; color: #0369a1; }}
   .print-btn {{ padding: 8px 14px; background: #0f172a; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; }}
-  @media print {{ .print-btn {{ display: none; }} body {{ margin: 0; }} }}
+  @media print {{ .print-btn {{ display: none; }} body {{ margin: 0; }} @page {{ margin: 14mm; }} }}
 </style></head><body>
 <header>
-  <div><h1 style="margin:0;font-size:22px;">Gateview Security Audit Report</h1><div class="muted">{host} • {plat:?} • Profile: {prof} • {ts}</div></div>
+  <div><h1 style="margin:0;font-size:22px;">Firewall Policy Audit: {host}</h1><div class="muted">{plat:?} · Profile: {prof} · Source: {src} · {ts}</div></div>
   <div style="text-align:right;"><div class="score">{score}/100</div><button class="print-btn" onclick="window.print()">Print / Save PDF</button></div>
 </header>
 <h2>Summary</h2>
-<p><strong>Rules:</strong> {tot} total ({en} enabled, {auto} automatic) &nbsp;|&nbsp; <strong>Interfaces:</strong> {ifn} &nbsp;|&nbsp; <strong>Aliases:</strong> {aln} &nbsp;|&nbsp; <strong>Accepted Risks:</strong> {accn}</p>
+<p><strong>Rules:</strong> {tot} total ({en} enabled, {auto} automatic) &nbsp;|&nbsp; <strong>Interfaces:</strong> {ifn} &nbsp;|&nbsp; <strong>Aliases:</strong> {aln} &nbsp;|&nbsp; <strong>NAT Forwards:</strong> {natn} &nbsp;|&nbsp; <strong>Accepted Risks:</strong> {accn}</p>
 <h2>Audit Findings ({fc})</h2>
 <table><thead><tr><th>Severity</th><th>Code</th><th>Interface</th><th>Detail</th></tr></thead><tbody>{findings_html}</tbody></table>
+<h2>Explicit Zone Reachability</h2>
+<table><thead><tr><th>Source</th><th>Destination</th><th>Verdict</th><th>Rules</th><th>Ports</th></tr></thead><tbody>{matrix_rows_html}</tbody></table>
 <h2>Interfaces &amp; Subnets</h2>
 <table><thead><tr><th>ID</th><th>Zone</th><th>Device</th><th>CIDR</th></tr></thead><tbody>{ifaces_html}</tbody></table>
 </body></html>"#,
         host = html_escape(&snap.hostname),
         plat = snap.platform,
         prof = html_escape(&audit.profile),
+        src = html_escape(&snap.source),
         ts = html_escape(&snap.captured_at),
         score = audit.score,
         score_col = if audit.score >= 85 { "#15803d" } else if audit.score >= 60 { "#b45309" } else { "#b91c1c" },
@@ -1121,9 +1156,11 @@ async fn export_html_report(
         auto = audit.automatic_rules,
         ifn = snap.interfaces.len(),
         aln = snap.aliases.len(),
+        natn = snap.nat_rules.len(),
         accn = audit.accepted_count,
         fc = audit.findings.len(),
         findings_html = findings_html,
+        matrix_rows_html = matrix_rows_html,
         ifaces_html = ifaces_html,
     );
     (

@@ -137,15 +137,15 @@ pub fn lookup_ip(ip_str: &str) -> GeoPoint {
 
 pub fn generate_demo_traffic(now_iso: &str) -> Vec<TrafficEvent> {
     let samples: &[(&str, &str, &str, &str, &str, &str, &str, &str)] = &[
-        ("block", "in", "wan", "tcp", "185.220.101.42", "10.0.0.58", "22", "Default deny (SSH scan)"),
-        ("block", "in", "wan", "tcp", "95.161.221.14", "10.0.0.58", "3389", "Default deny (RDP probe)"),
-        ("block", "in", "wan", "tcp", "218.92.0.107", "10.0.0.58", "22", "Default deny (SSH brute)"),
-        ("block", "in", "wan", "tcp", "118.25.6.39", "10.0.0.58", "445", "Default deny (SMB scan)"),
-        ("block", "in", "wan", "tcp", "175.45.176.8", "10.0.0.58", "23", "Default deny (Telnet probe)"),
-        ("block", "in", "wan", "tcp", "177.54.148.21", "10.0.0.58", "8080", "Default deny (HTTP proxy scan)"),
-        ("block", "in", "wan", "tcp", "113.161.72.90", "10.0.0.58", "22", "Default deny (SSH scan)"),
-        ("block", "in", "wan", "tcp", "194.26.135.88", "10.0.0.58", "5900", "Default deny (VNC probe)"),
-        ("block", "in", "wan", "tcp", "41.79.22.15", "10.0.0.58", "443", "Default deny (TLS probe)"),
+        ("block", "in", "wan", "tcp", "185.220.101.42", "198.51.100.10", "22", "Default deny (SSH scan)"),
+        ("block", "in", "wan", "tcp", "95.161.221.14", "198.51.100.10", "3389", "Default deny (RDP probe)"),
+        ("block", "in", "wan", "tcp", "218.92.0.107", "198.51.100.10", "22", "Default deny (SSH brute)"),
+        ("block", "in", "wan", "tcp", "118.25.6.39", "198.51.100.10", "445", "Default deny (SMB scan)"),
+        ("block", "in", "wan", "tcp", "175.45.176.8", "198.51.100.10", "23", "Default deny (Telnet probe)"),
+        ("block", "in", "wan", "tcp", "177.54.148.21", "198.51.100.10", "8080", "Default deny (HTTP proxy scan)"),
+        ("block", "in", "wan", "tcp", "113.161.72.90", "198.51.100.10", "22", "Default deny (SSH scan)"),
+        ("block", "in", "wan", "tcp", "194.26.135.88", "198.51.100.10", "5900", "Default deny (VNC probe)"),
+        ("block", "in", "wan", "tcp", "41.79.22.15", "198.51.100.10", "443", "Default deny (TLS probe)"),
         ("pass", "in", "wan", "tcp", "34.120.54.10", "10.0.20.10", "443", "WAN: allow HTTPS to ReverseProxy (NAT)"),
         ("pass", "in", "wan", "udp", "52.94.236.248", "10.0.0.1", "51820", "WAN: allow WireGuard handshakes"),
         ("pass", "in", "wan", "tcp", "82.132.248.19", "10.0.30.21", "32400", "WAN: allow Plex remote stream"),
@@ -155,8 +155,8 @@ pub fn generate_demo_traffic(now_iso: &str) -> Vec<TrafficEvent> {
         ("pass", "out", "opt2", "tcp", "10.0.20.10", "203.0.113.45", "443", "SERVERS: allow outbound internet"),
         ("pass", "out", "opt3", "tcp", "10.0.30.21", "165.22.54.12", "443", "MEDIA: allow metadata scraper HTTPS"),
         ("pass", "in", "wan", "tcp", "24.114.88.20", "10.0.20.236", "25565", "WAN: allow game server inbound"),
-        ("block", "in", "wan", "tcp", "46.161.27.99", "10.0.0.58", "22", "Default deny (SSH scan)"),
-        ("block", "in", "wan", "tcp", "103.42.90.11", "10.0.0.58", "80", "Default deny (HTTP scan)"),
+        ("block", "in", "wan", "tcp", "46.161.27.99", "198.51.100.10", "22", "Default deny (SSH scan)"),
+        ("block", "in", "wan", "tcp", "103.42.90.11", "198.51.100.10", "80", "Default deny (HTTP scan)"),
     ];
 
     samples

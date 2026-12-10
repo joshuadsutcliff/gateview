@@ -566,7 +566,7 @@ function renderNodeEdgeLayout(layout, g, visibleEdges, pairGroups, hasFocus, foc
     const focused = isEdgeFocused(e);
     const isInward = layout === 'trust' && isPass && p1.tier > p2.tier;
     const color = isInward ? '#fbbf24' : (isPass ? '#34d399' : '#fb7185');
-    const opacity = hasFocus ? (focused ? 0.96 : 0.06) : (isInward ? 0.58 : 0.25);
+    const opacity = hasFocus ? (focused ? 1.0 : 0.18) : (isInward ? 0.82 : 0.68);
     const strokeW = focused ? Math.min(4.2, 2.4 + Math.log10((e.packets || 0) + 1)) : (isInward ? 2 : 1.4);
 
     const k = [e.source, e.target].sort().join('::');
@@ -620,17 +620,18 @@ function renderNodeEdgeLayout(layout, g, visibleEdges, pairGroups, hasFocus, foc
       ly = (p1.y + 2 * my + p2.y) / 4;
     }
 
-    const animCls = (focused && isPass) ? 'edge-flow' : '';
+    const animCls = '';
     const dashAttr = (!isPass) ? 'stroke-dasharray="5 4"' : '';
     const mId = isInward ? 'arr-inward' : (isPass ? 'arr-pass' : 'arr-block');
     const marker = focused ? `marker-end="url(#${mId})"` : '';
-    const filt = focused ? 'filter="url(#glow)"' : '';
+    const filt = '';
+    const sw = Math.max(2.0, strokeW);
 
     // Wider invisible hit target for easy edge clicking
     html += `<g class="topo-edge" style="cursor:pointer" onclick="selectTopoEdge('${escJs(e.id)}', event)">
       <path d="${d}" fill="none" stroke="transparent" stroke-width="14"/>
-      <path d="${d}" fill="none" stroke="${color}" stroke-opacity="${opacity}" stroke-width="${strokeW}" class="${animCls}" ${dashAttr} ${marker} ${filt}>
-        <title>Click to inspect: ${escHtml(e.source)} -&gt; ${escHtml(e.target)} (${escHtml(e.action.toUpperCase())}) | ${e.rule_count} rules | ports: ${escHtml(e.ports.join(', ') || 'any')}</title>
+      <path d="${d}" fill="none" stroke="${color}" stroke-opacity="${opacity}" stroke-width="${sw}" class="${animCls}" ${dashAttr} ${marker} ${filt}>
+        <title>${escHtml(e.source)} -&gt; ${escHtml(e.target)} (${escHtml(e.action.toUpperCase())}): ${e.rule_count} rules on ${escHtml(e.ports.join(', ') || 'any')}. Click to inspect.</title>
       </path>
     </g>`;
 
@@ -660,7 +661,7 @@ function renderNodeEdgeLayout(layout, g, visibleEdges, pairGroups, hasFocus, foc
         onclick="toggleTopoNode('${escJs(node.id)}')"
         onmouseenter="hoverTopoNode('${escJs(node.id)}')"
         onmouseleave="hoverTopoNode(null)">
-      <rect x="${-nodeW/2}" y="${-nodeH/2}" width="${nodeW}" height="${nodeH}" rx="12" fill="${bg}" stroke="${stroke}" stroke-width="${sw}" ${isFocus ? 'filter="url(#glow)"' : ''}/>
+      <rect x="${-nodeW/2}" y="${-nodeH/2}" width="${nodeW}" height="${nodeH}" rx="10" fill="${bg}" stroke="${stroke}" stroke-width="${sw}"/>
       <text y="-8" text-anchor="middle" fill="#e6edf7" font-size="12" font-weight="700">${escHtml(node.label)}</text>
       <text y="6" text-anchor="middle" fill="#8b9bb4" font-size="9.8" font-family="monospace">${escHtml(node.cidr || node.device)}</text>
       <g onclick="openNodeRulesPopout('${escJs(node.id)}', event)" style="cursor:pointer">

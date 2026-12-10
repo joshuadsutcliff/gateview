@@ -220,7 +220,7 @@ mod tests {
             &PacketQuery {
                 ingress_interface: "wan".into(),
                 src_ip: "1.2.3.4".into(),
-                dst_ip: "10.0.0.58".into(),
+                dst_ip: "198.51.100.10".into(),
                 protocol: "tcp".into(),
                 dst_port: Some(443),
                 src_port: None,
@@ -291,10 +291,10 @@ mod tests {
         });
         let aliases_json = serde_json::json!({"rows": [{"name": "Web", "type": "port", "content": "80\n443", "enabled": "1", "description": "Web"}]});
         let stats_json = serde_json::json!({"stats": {"14c59becd4494e93a089a3de39db026e": {"evaluations": 42, "packets": 19, "bytes": 4096, "states": 2}}});
-        let ifaces_json = serde_json::json!([{"identifier": "wan", "device": "em1", "description": "WAN", "addr4": "10.0.0.58/24", "status": "up", "enabled": true}]);
+        let ifaces_json = serde_json::json!([{"identifier": "wan", "device": "em1", "description": "WAN", "addr4": "198.51.100.10/24", "status": "up", "enabled": true}]);
         let states_json = serde_json::json!({"current": "34", "limit": "200500"});
 
-        let snap = parse_api::parse_opnsense_api("10.0.0.58", "2026-12-05", &rules_json, &aliases_json, Some(&stats_json), Some(&ifaces_json), Some(&states_json));
+        let snap = parse_api::parse_opnsense_api("198.51.100.10", "2026-12-05", &rules_json, &aliases_json, Some(&stats_json), Some(&ifaces_json), Some(&states_json));
         assert_eq!(snap.rules.len(), 2);
         assert!(snap.rules[0].automatic);
         assert!(!snap.rules[1].automatic);

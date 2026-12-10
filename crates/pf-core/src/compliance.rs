@@ -105,8 +105,11 @@ fn check_untrusted_isolation(
                     Severity::High,
                     &r.id,
                     &iface.id,
-                    format!("Untrusted zone {} allows unrestricted pass-any", iface.name),
-                    format!("Rule #{} on {} permits unrestricted outbound traffic.", r.order, iface.name),
+                    format!("{} allows unrestricted egress", iface.name),
+                    format!(
+                        "Rule #{} permits {} to reach any IP and port, including RFC1918. Scope to WAN or block RFC1918 above.",
+                        r.order, iface.name
+                    ),
                 ));
             }
         }
@@ -148,10 +151,10 @@ fn check_block_logging(
                 severity.clone(),
                 &r.id,
                 &r.interface,
-                "Explicit block rule has logging disabled".into(),
+                format!("Block rule #{} lacks logging", r.order),
                 format!(
-                    "Rule #{} ({}) blocks traffic without logging; enable logging for forensic visibility.",
-                    r.order,
+                    "Denied traffic on {} ({}) drops silently. Enable logging for triage.",
+                    r.interface,
                     if r.description.is_empty() { &r.dst } else { &r.description }
                 ),
             ));

@@ -3,24 +3,57 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Gateview — Firewall Policy &amp; Topology Studio</title>
+<title>Gateview | Firewall Policy &amp; Audit</title>
+<script>
+  (function(){
+    try {
+      var t = localStorage.getItem('gateview-theme');
+      if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+    } catch(e) {}
+  })();
+</script>
 <style>
   :root {
     --bg: #080c13;
-    --surface: rgba(15, 21, 33, 0.88);
+    --bg-bar: #0c121e;
+    --bg-sub: #0a0f19;
+    --bg-input: #070b12;
+    --bg-canvas: #06090f;
+    --surface: rgba(15, 21, 33, 0.92);
     --surface-solid: #0f1521;
     --surface-2: #141c2c;
-    --border: rgba(255, 255, 255, 0.08);
-    --border-hi: rgba(56, 189, 248, 0.4);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(56, 189, 248, 0.45);
     --text: #e6edf7;
     --muted: #8b9bb4;
     --cyan: #38bdf8;
     --emerald: #34d399;
     --amber: #fbbf24;
+    --orange: #fb923c;
     --rose: #fb7185;
     --violet: #a78bfa;
     --mono: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, monospace;
     --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  :root[data-theme="light"] {
+    --bg: #f4f7fb;
+    --bg-bar: #ffffff;
+    --bg-sub: #edf2f8;
+    --bg-input: #ffffff;
+    --bg-canvas: #eef3f9;
+    --surface: rgba(255, 255, 255, 0.94);
+    --surface-solid: #ffffff;
+    --surface-2: #e9eff7;
+    --border: rgba(15, 23, 42, 0.14);
+    --border-hi: rgba(14, 116, 144, 0.55);
+    --text: #0f172a;
+    --muted: #475569;
+    --cyan: #0e7490;
+    --emerald: #047857;
+    --amber: #b45309;
+    --orange: #c2410c;
+    --rose: #be123c;
+    --violet: #6d28d9;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; width: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: var(--sans); }
@@ -30,42 +63,44 @@
 
   .topbar {
     height: 52px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 0 16px; background: #0c121e; border-bottom: 1px solid var(--border);
+    padding: 0 16px; background: var(--bg-bar); border-bottom: 1px solid var(--border);
   }
   .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .logo {
-    width: 30px; height: 30px; border-radius: 8px; flex-shrink: 0;
-    background: linear-gradient(135deg, #38bdf8, #818cf8);
-    display: grid; place-items: center; font-weight: 800; color: #06101d; font-size: 15px;
+    width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0;
+    background: var(--cyan);
+    display: grid; place-items: center; font-weight: 800; color: var(--bg); font-size: 14px;
   }
-  .brand-title { font-size: 15px; font-weight: 700; white-space: nowrap; }
+  .brand-title { font-size: 15px; font-weight: 700; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
+  .sample-tag { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; background: rgba(251,191,36,0.16); color: var(--amber); border: 1px solid rgba(251,191,36,0.4); text-transform: uppercase; }
   .brand-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
 
-  /* Compact clickable telemetry pills in header */
-  .telem-strip { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow-x: auto; }
+  /* Compact inline telemetry bar in header */
+  .telem-strip { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; overflow-x: auto; font-family: var(--mono); font-size: 11.5px; }
   .tpill {
-    background: rgba(255,255,255,0.04); border: 1px solid var(--border); border-radius: 8px;
-    padding: 4px 10px; font-size: 11.5px; font-family: var(--mono); color: var(--text);
-    cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
-    transition: all 0.14s ease;
+    background: transparent; border: none; border-radius: 5px;
+    padding: 4px 6px; font-size: 11.5px; font-family: var(--mono); color: var(--text);
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    transition: background 0.14s ease;
   }
-  .tpill:hover { border-color: var(--border-hi); background: rgba(56,189,248,0.1); }
+  .tpill:hover { background: rgba(56,189,248,0.12); }
   .tpill .tl { color: var(--muted); font-size: 10px; text-transform: uppercase; font-family: var(--sans); font-weight: 600; }
 
-  .actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
   .btn {
-    background: rgba(255,255,255,0.05); color: var(--text);
+    background: var(--surface-2); color: var(--text);
     border: 1px solid var(--border); border-radius: 7px;
     padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
     transition: all 0.14s ease; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
   }
   .btn:hover { background: rgba(56,189,248,0.14); border-color: var(--border-hi); }
-  .btn-primary { background: linear-gradient(135deg, rgba(56,189,248,0.24), rgba(129,140,248,0.24)); border-color: rgba(56,189,248,0.45); }
+  .btn-primary { background: var(--cyan); color: var(--bg); border-color: var(--cyan); }
+  .btn-primary:hover { opacity: 0.9; background: var(--cyan); }
 
   /* Tab bar (42px) */
   .tabbar {
     height: 42px; flex-shrink: 0; display: flex; align-items: center; gap: 4px;
-    padding: 0 16px; background: #0a0f19; border-bottom: 1px solid var(--border);
+    padding: 0 16px; background: var(--bg-sub); border-bottom: 1px solid var(--border);
   }
   .tab {
     height: 100%; padding: 0 16px; border: none; border-bottom: 2px solid transparent;
@@ -83,9 +118,9 @@
   /* Per-tab slim toolbar */
   .subbar {
     flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 8px 14px; background: rgba(13, 19, 31, 0.92); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+    padding: 8px 14px; background: var(--bg-bar); border-bottom: 1px solid var(--border); flex-wrap: wrap;
   }
-  .pill-group { display: inline-flex; gap: 3px; background: rgba(7,10,16,0.8); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+  .pill-group { display: inline-flex; gap: 3px; background: var(--bg-input); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
   .pill { background: transparent; color: var(--muted); border: none; border-radius: 6px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
   .pill.active { background: rgba(56,189,248,0.18); color: var(--cyan); }
 
@@ -93,33 +128,26 @@
   .split { flex: 1; min-height: 0; display: flex; width: 100%; overflow: hidden; }
   .split-main { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; position: relative; }
   .splitter {
-    width: 5px; flex-shrink: 0; cursor: col-resize; background: rgba(255,255,255,0.04);
+    width: 5px; flex-shrink: 0; cursor: col-resize; background: var(--border);
     transition: background 0.14s ease;
   }
   .splitter:hover, .splitter.dragging { background: rgba(56,189,248,0.5); }
   .split-side {
     width: 340px; min-width: 240px; max-width: 55vw; flex-shrink: 0; height: 100%;
-    background: #0c121e; border-left: 1px solid var(--border);
+    background: var(--bg-bar); border-left: 1px solid var(--border);
     padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
   }
   .split-side.collapsed { display: none; }
 
-  /* Topology canvas: crisp obsidian + zero-banding vector blueprint grid */
+  /* Topology canvas */
   .topo-wrap {
     flex: 1; min-height: 0; width: 100%; position: relative; overflow: hidden;
-    background-color: #06090f;
-    background-image:
-      radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px),
-      linear-gradient(to right, rgba(56, 189, 248, 0.03) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(56, 189, 248, 0.03) 1px, transparent 1px);
-    background-size: 24px 24px, 120px 120px, 120px 120px;
+    background-color: var(--bg-canvas);
   }
   svg#topoSvg { width: 100%; height: 100%; display: block; }
-  .edge-flow { stroke-dasharray: 7 6; animation: dash 1.5s linear infinite; }
-  @keyframes dash { to { stroke-dashoffset: -26; } }
   .topo-legend {
     flex-shrink: 0; display: flex; gap: 16px; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    font-size: 11px; color: var(--muted); background: #0a0f19; padding: 6px 14px; border-top: 1px solid var(--border);
+    font-size: 11px; color: var(--muted); background: var(--bg-sub); padding: 6px 14px; border-top: 1px solid var(--border);
   }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; }
 
@@ -134,7 +162,7 @@
   table.matrix { border-collapse: separate; border-spacing: 6px; width: 100%; }
   table.matrix th {
     font-size: 11px; font-family: var(--mono); color: var(--muted); padding: 8px 6px; text-align: center;
-    position: sticky; top: 0; background: #0b101b; z-index: 3; border-radius: 6px;
+    position: sticky; top: 0; background: var(--bg-sub); z-index: 3; border-radius: 6px;
   }
   table.matrix th.row-hdr { left: 0; z-index: 4; text-align: left; min-width: 140px; }
   table.matrix td {
@@ -148,32 +176,33 @@
   .cell-allowall { background: rgba(52, 211, 153, 0.13); border-color: rgba(52, 211, 153, 0.34) !important; color: var(--emerald); }
   .cell-allowpartial { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.32) !important; color: var(--amber); }
   .cell-blocked { background: rgba(251, 113, 133, 0.14); border-color: rgba(251, 113, 133, 0.36) !important; color: var(--rose); }
-  .cell-implicitdeny { background: rgba(255,255,255,0.02); color: #526179; }
-  .cell-diag { background: rgba(255,255,255,0.015); color: #475569; border-style: dashed !important; cursor: default !important; }
+  .cell-implicitdeny { background: var(--surface-2); color: var(--muted); }
+  .cell-diag { background: transparent; color: var(--muted); opacity: 0.7; border-style: dashed !important; cursor: default !important; }
 
   /* Inputs, Badges, Tables */
   input, select, textarea {
-    background: #070b12; color: var(--text); border: 1px solid var(--border); border-radius: 7px;
+    background: var(--bg-input); color: var(--text); border: 1px solid var(--border); border-radius: 7px;
     padding: 6px 10px; font-size: 12.5px; font-family: var(--mono);
   }
   input:focus, select:focus { outline: none; border-color: var(--cyan); }
-  .chip { display: inline-block; padding: 2px 6px; border-radius: 5px; font-family: var(--mono); font-size: 10.5px; background: rgba(0,0,0,0.4); margin: 1px; color: var(--text); }
+  .chip { display: inline-block; padding: 2px 6px; border-radius: 5px; font-family: var(--mono); font-size: 10.5px; background: var(--bg-sub); border: 1px solid var(--border); margin: 1px; color: var(--text); }
   .alias-pill {
     display: inline-block; padding: 2px 7px; border-radius: 6px; font-family: var(--mono); font-size: 11px;
-    background: rgba(167, 139, 250, 0.15); border: 1px solid rgba(167, 139, 250, 0.4); color: #c4b5fd;
+    background: rgba(167, 139, 250, 0.15); border: 1px solid rgba(167, 139, 250, 0.4); color: var(--violet);
     cursor: pointer;
   }
   .alias-pill:hover { background: rgba(167, 139, 250, 0.28); }
-  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; text-transform: uppercase; font-family: var(--mono); }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 700; text-transform: uppercase; font-family: var(--mono); }
   .b-pass { background: rgba(52,211,153,0.18); color: var(--emerald); }
-  .b-block, .b-reject { background: rgba(251,113,133,0.18); color: var(--rose); }
+  .b-block { background: rgba(251,113,133,0.18); color: var(--rose); }
+  .b-reject { background: transparent; border: 1px solid var(--orange); color: var(--orange); }
   .b-critical, .b-high { background: rgba(251,113,133,0.22); color: var(--rose); }
   .b-medium { background: rgba(251,191,36,0.2); color: var(--amber); }
   .b-low, .b-info { background: rgba(56,189,248,0.16); color: var(--cyan); }
 
   table.data { width: 100%; border-collapse: collapse; font-size: 12px; }
   table.data thead th {
-    position: sticky; top: 0; background: #0c121e; z-index: 2;
+    position: sticky; top: 0; background: var(--bg-bar); z-index: 2;
     text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.7px;
     color: var(--muted); padding: 9px 8px; border-bottom: 1px solid var(--border);
     user-select: none;
@@ -182,16 +211,16 @@
   table.data thead th.sortable:hover { color: var(--text); }
   table.data thead th.sort-active { color: var(--cyan); }
   .sort-ind { margin-left: 4px; font-size: 9px; opacity: 0.85; }
-  table.data td { padding: 8px; border-bottom: 1px solid rgba(255,255,255,0.04); font-family: var(--mono); }
-  table.data tr:hover { background: rgba(56,189,248,0.05); }
+  table.data td { padding: 8px; border-bottom: 1px solid var(--border); font-family: var(--mono); }
+  table.data tr:hover { background: rgba(56,189,248,0.06); }
   tr.hl-rule { background: rgba(56,189,248,0.18) !important; outline: 1px solid var(--cyan); }
   tr.hl-shadow { background: rgba(251,191,36,0.14) !important; outline: 1px solid var(--amber); }
 
-  .bar-bg { width: 70px; height: 6px; background: rgba(255,255,255,0.08); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
-  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--violet)); }
+  .bar-bg { width: 70px; height: 6px; background: var(--border); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
+  .bar-fill { height: 100%; background: var(--cyan); }
 
   /* Packet Tester */
-  .sim-left { width: 340px; flex-shrink: 0; background: #0c121e; border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; }
+  .sim-left { width: 340px; flex-shrink: 0; background: var(--bg-bar); border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; }
   .sim-right { flex: 1; min-width: 0; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
   .form-row { margin-bottom: 10px; }
   .form-row label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
@@ -199,10 +228,10 @@
   .verdict { padding: 14px 16px; border-radius: 10px; border: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
   .verdict.pass { background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.42); }
   .verdict.block { background: rgba(251,113,133,0.12); border-color: rgba(251,113,133,0.42); }
-  .pipe-box { background: rgba(9,13,21,0.85); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+  .pipe-box { background: var(--bg-sub); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
 
   /* Rules breakdown strip */
-  .rules-top { flex-shrink: 0; padding: 12px 16px; background: #0b101b; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; max-height: 38vh; overflow-y: auto; }
+  .rules-top { flex-shrink: 0; padding: 12px 16px; background: var(--bg-sub); border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; max-height: 32vh; overflow-y: auto; }
   .dist-bar { height: 8px; border-radius: 6px; overflow: hidden; display: flex; background: rgba(255,255,255,0.06); }
   .rules-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 16px 16px; }
 
@@ -232,20 +261,22 @@
     <div class="brand">
       <div class="logo">G</div>
       <div>
-        <div class="brand-title">Gateview</div>
+        <div class="brand-title"><span>Gateview</span><span id="sampleDataTag" class="sample-tag hidden">Sample XML</span></div>
         <div class="brand-sub" id="hdrMeta">Loading...</div>
       </div>
     </div>
 
     <div class="telem-strip">
-      <button class="tpill" onclick="jumpToAudit()" title="Jump to Audit Findings"><span class="tl">Score</span> <strong id="kScore">--</strong></button>
+      <select id="hdrSnapSelect" title="Switch active snapshot" onchange="if(this.value) selectSnap(Number(this.value))" style="max-width:170px; padding:3px 7px; font-size:11px;"></select>
+      <button class="tpill" onclick="jumpToAudit()" title="Open Audit Findings"><span class="tl">Score</span> <strong id="kScore">--</strong></button>
       <button class="tpill" onclick="switchTabByName('rules')" title="View Firewall Rules"><span class="tl">Rules</span> <strong id="kRules">--</strong></button>
       <button class="tpill" onclick="switchTabByName('matrix')" title="Open Zone Matrix"><span class="tl">Zones</span> <strong id="kIfaces">--</strong></button>
       <button class="tpill" onclick="openAliasNatDrawer()" title="Inspect Aliases & NAT"><span class="tl">Aliases/NAT</span> <strong id="kAliases">--</strong></button>
-      <button class="tpill" onclick="switchTabByName('msp')" title="Live States & Snapshots"><span class="tl">States</span> <strong id="kStates">--</strong></button>
+      <button class="tpill hidden" id="kStatesPill" onclick="switchTabByName('msp')"><span class="tl">States</span> <strong id="kStates">--</strong></button>
     </div>
 
     <div class="actions">
+      <button class="btn" id="btnThemeToggle" onclick="toggleTheme()" title="Toggle Light / Dark theme">Light</button>
       <button class="btn btn-primary" onclick="openModal('opnsenseModal')">Connect API</button>
       <button class="btn" onclick="openModal('uploadModal')">Upload XML</button>
       <a class="btn" id="btnExportPdf" href="/api/export/report" target="_blank" style="text-decoration:none;">Print / PDF</a>
@@ -259,7 +290,7 @@
     <button class="tab" data-tab="matrix" onclick="switchTabByName('matrix')">Zone Matrix</button>
     <button class="tab" data-tab="sim" onclick="switchTabByName('sim')">Packet Tester</button>
     <button class="tab" data-tab="rules" onclick="switchTabByName('rules')">Rules &amp; Audit</button>
-    <button class="tab" data-tab="msp" onclick="switchTabByName('msp')">MSP Fleet &amp; Drift</button>
+    <button class="tab" data-tab="msp" onclick="switchTabByName('msp')">Fleet &amp; Snapshots</button>
     <button class="tab" data-tab="geo" onclick="switchTabByName('geo'); loadGeoTraffic()">Geo-IP &amp; Live Traffic</button>
   </nav>
 
@@ -362,21 +393,23 @@
     <section id="tab-sim" class="tab-pane hidden">
       <div class="split">
         <div class="sim-left">
-          <div class="insp-sec">Packet Query</div>
-          <div class="form-row"><label>Ingress Interface</label><select id="simIface"></select></div>
-          <div class="form-row"><label>Source IP</label><input id="simSrc" value="10.0.40.50" /></div>
-          <div class="form-row"><label>Destination IP</label><input id="simDst" value="10.0.20.22" /></div>
-          <div class="form-row"><label>Protocol</label>
-            <select id="simProto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select>
-          </div>
-          <div class="form-row"><label>Destination Port (optional)</label><input id="simPort" value="443" /></div>
-          <button class="btn btn-primary" style="width:100%; justify-content:center; padding:8px;" onclick="runSim()">Trace Packet Path</button>
+          <form onsubmit="event.preventDefault(); runSim();">
+            <div class="insp-sec">Packet Query</div>
+            <div class="form-row"><label>Ingress Interface</label><select id="simIface"></select></div>
+            <div class="form-row"><label>Source IP</label><input id="simSrc" value="192.168.30.50" /></div>
+            <div class="form-row"><label>Destination IP</label><input id="simDst" value="192.168.20.10" /></div>
+            <div class="form-row"><label>Protocol</label>
+              <select id="simProto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select>
+            </div>
+            <div class="form-row"><label>Destination Port (optional)</label><input id="simPort" value="443" /></div>
+            <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center; padding:8px;">Trace Packet Path (Enter)</button>
+          </form>
 
           <div class="insp-sec" style="margin-top:18px;">Quick Presets</div>
           <div id="simPresets" style="display:flex; flex-direction:column; gap:6px;"></div>
         </div>
         <div class="sim-right" id="simOutput">
-          <div style="color:var(--muted); font-size:13px;">Run a packet query or click a preset on the left to visualize the FreeBSD <code>pf</code> evaluation pipeline and rule-by-rule trace.</div>
+          <div style="color:var(--muted); font-size:13px;">Enter a 5-tuple and ingress interface, or pick a preset, then press Enter to trace NAT, floating rules, and interface rules.</div>
         </div>
       </div>
     </section>
@@ -452,7 +485,7 @@
             <button class="btn btn-primary" onclick="runDiff()">Run Diff</button>
           </div>
         </div>
-        <span id="mspStatusMsg" style="font-size:11.5px; color:var(--muted); font-family:var(--mono);">Scheduled poller active (60s check)</span>
+        <span id="mspStatusMsg" style="font-size:11.5px; color:var(--muted); font-family:var(--mono);">No targets enrolled (poller idle)</span>
       </div>
 
       <!-- Sub-view A: Fleet Dashboard -->
@@ -517,18 +550,19 @@
             <button class="pill" onclick="setGeoMode('3d', this)">3D Globe</button>
           </div>
           <label style="font-size:11.5px; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
-            <input type="checkbox" id="geoDemoToggle" checked onchange="toggleGeoDemo(this.checked)" /> Demo Traffic
+            <input type="checkbox" id="geoDemoToggle" checked onchange="toggleGeoDemo(this.checked); updateGeoDemoBanner();" /> Demo Traffic
           </label>
+          <span id="geoDemoBanner" class="sample-tag">Synthetic Demo Data</span>
           <label style="font-size:11.5px; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
             <input type="checkbox" id="geoPollToggle" onchange="toggleGeoPoll(this.checked)" /> Live Poll (5s)
           </label>
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
-          <button class="btn" onclick="previewOrPushGeoIp(true)">Preview OPNsense Rule</button>
-          <button class="btn btn-primary" onclick="previewOrPushGeoIp(false)">Push to OPNsense</button>
+          <button class="btn" onclick="previewOrPushGeoIp(true)">Preview Geo-IP Alias</button>
+          <button class="btn btn-primary" onclick="previewOrPushGeoIp(false)">Push Alias to OPNsense</button>
         </div>
       </div>
-      <div style="flex-shrink:0; padding:6px 14px; background:#0a0f19; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+      <div style="flex-shrink:0; padding:6px 14px; background:var(--bg-sub); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
         <div id="geoContinentBar" style="display:flex; gap:5px; flex-wrap:wrap;"></div>
         <div id="geoImpactBar" style="font-size:11.5px;"></div>
       </div>
@@ -540,7 +574,7 @@
           </div>
         </div>
         <div class="splitter" id="geoSplitter" onmousedown="startSplitDrag(event, 'geoLogPane')"></div>
-        <aside class="split-side" id="geoLogPane" style="width:500px; padding:10px 12px;">
+        <aside class="split-side" id="geoLogPane" style="width:520px; padding:10px 12px;">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <div class="pill-group" id="geoLogFilterGroup">
               <button class="pill active" onclick="setGeoLogFilter('all', this)">All</button>
@@ -550,8 +584,8 @@
             <input id="geoLogSearch" placeholder="Filter IP, country, port..." style="flex:1; min-width:140px;" oninput="renderGeoLogs()" />
           </div>
           <div style="flex:1; min-height:0; overflow:auto;">
-            <table class="data">
-              <thead><tr><th>Act</th><th>IF</th><th>Geo</th><th>Source</th><th>Target</th><th>Rule</th><th></th></tr></thead>
+            <table class="data" style="table-layout:fixed;">
+              <thead><tr><th style="width:60px;">Act</th><th style="width:54px;">Geo</th><th style="width:168px;">Flow</th><th>Rule</th><th style="width:58px;"></th></tr></thead>
               <tbody id="geoLogTbody"></tbody>
             </table>
           </div>
@@ -606,8 +640,8 @@
     <h3>Add OPNsense Fleet Target</h3>
     <div class="form-row"><label>Client Name</label><input id="tgtClient" placeholder="e.g. Acme Corp" /></div>
     <div class="form-row"><label>Site Name</label><input id="tgtSite" placeholder="e.g. Denver HQ" /></div>
-    <div class="form-row"><label>OPNsense URL</label><input id="tgtUrl" placeholder="https://10.0.0.58" /></div>
-    <div class="form-row"><label>API Key File (must be inside ~/.config/gateview/)</label><input id="tgtKeyFile" value="/home/josh/.config/gateview/opnsense-lab-apikey.txt" /></div>
+    <div class="form-row"><label>OPNsense URL</label><input id="tgtUrl" placeholder="https://192.168.1.1" /></div>
+    <div class="form-row"><label>API Key File (must be inside ~/.config/gateview/)</label><input id="tgtKeyFile" placeholder="~/.config/gateview/opnsense-apikey.txt" /></div>
     <div class="form-row"><label>Auto-Poll Interval (minutes, 0 = manual)</label><input id="tgtPoll" type="number" value="60" /></div>
     <div class="form-row">
       <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
@@ -667,14 +701,14 @@
 <div id="opnsenseModal" class="modal-bg hidden" onclick="if(event.target===this) closeModal('opnsenseModal')">
   <div class="modal">
     <h3>Connect Live OPNsense REST API</h3>
-    <div class="form-row"><label>Client / Site Label (optional)</label><input id="apiClientName" value="Homelab" /></div>
-    <div class="form-row"><label>OPNsense URL</label><input id="apiUrl" value="https://10.0.0.58" /></div>
-    <div class="form-row"><label>Local API Key File Path (must be inside ~/.config/gateview/)</label><input id="apiKeyFile" value="/home/josh/.config/gateview/opnsense-lab-apikey.txt" /></div>
+    <div class="form-row"><label>Client / Site Label (optional)</label><input id="apiClientName" placeholder="e.g. Primary Firewall" /></div>
+    <div class="form-row"><label>OPNsense URL</label><input id="apiUrl" placeholder="https://192.168.1.1" /></div>
+    <div class="form-row"><label>Local API Key File Path (must be inside ~/.config/gateview/)</label><input id="apiKeyFile" placeholder="~/.config/gateview/opnsense-apikey.txt" /></div>
     <div class="form-row"><label>Or API Key</label><input id="apiKey" placeholder="Leave blank if using key file" /></div>
     <div class="form-row"><label>Or API Secret</label><input id="apiSecret" type="password" placeholder="Leave blank if using key file" /></div>
     <div class="form-row">
       <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
-        <input type="checkbox" id="apiVerifyTls" style="width:auto;" /> Verify TLS certificate (uncheck for self-signed lab certs)
+        <input type="checkbox" id="apiVerifyTls" checked style="width:auto;" /> Verify TLS certificate (uncheck for self-signed certs)
       </label>
     </div>
     <div id="apiErr" style="color:var(--rose); font-size:12px; margin-bottom:8px;"></div>
@@ -700,7 +734,27 @@ function csrfHeaders(extra = {}) {
   return Object.assign({ 'X-Gateview-Token': token }, extra);
 }
 
-// Global keyboard shortcuts: Esc closes overlays/focus, '/' focuses Rules search
+// Theme toggle (Dark default + Light mode, persisted in localStorage)
+function syncThemeButton() {
+  const btn = document.getElementById('btnThemeToggle');
+  if (!btn) return;
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  btn.textContent = isLight ? 'Dark' : 'Light';
+}
+function toggleTheme() {
+  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('gateview-theme', next); } catch(e) {}
+  syncThemeButton();
+}
+function updateGeoDemoBanner() {
+  const cb = document.getElementById('geoDemoToggle');
+  const badge = document.getElementById('geoDemoBanner');
+  if (cb && badge) badge.classList.toggle('hidden', !cb.checked);
+}
+
+// Global keyboard shortcuts: Esc closes overlays, 1-6 switch tabs, '/' focuses current tab filter
+const TAB_KEYS = ['topo', 'matrix', 'sim', 'rules', 'msp', 'geo'];
 document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') {
     closePopover();
@@ -710,10 +764,23 @@ document.addEventListener('keydown', (ev) => {
     return;
   }
   const tag = (document.activeElement?.tagName || '').toLowerCase();
-  if (ev.key === '/' && tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  if (ev.key >= '1' && ev.key <= '6' && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
     ev.preventDefault();
-    switchTabByName('rules');
-    document.getElementById('ruleSearch')?.focus();
+    const target = TAB_KEYS[Number(ev.key) - 1];
+    switchTabByName(target);
+    if (target === 'geo') loadGeoTraffic();
+    return;
+  }
+  if (ev.key === '/') {
+    ev.preventDefault();
+    const activeTab = document.querySelector('.tab.active')?.dataset?.tab;
+    if (activeTab === 'geo') {
+      document.getElementById('geoLogSearch')?.focus();
+    } else {
+      switchTabByName('rules');
+      document.getElementById('ruleSearch')?.focus();
+    }
   }
 });
 
@@ -746,6 +813,16 @@ function sampleIpForZone(id) {
 
 function findBackingRules(srcZone, dstZone, actionFilter = null) {
   if (!BUNDLE) return [];
+  // Prefer server-computed backing_rule_ids from pf-core (handles floating precedence, CIDR containment, IPv6)
+  const cell = (BUNDLE.matrix?.cells || []).find(
+    c => c.src_zone.toLowerCase() === srcZone.toLowerCase() && c.dst_zone.toLowerCase() === dstZone.toLowerCase()
+  );
+  if (cell && Array.isArray(cell.backing_rule_ids)) {
+    const byId = new Map(BUNDLE.snapshot.rules.map(r => [r.id, r]));
+    return cell.backing_rule_ids
+      .map(id => byId.get(id))
+      .filter(r => r && (!actionFilter || r.action === actionFilter));
+  }
   return BUNDLE.snapshot.rules.filter(r => {
     if (!r.enabled || r.automatic) return false;
     if (actionFilter && r.action !== actionFilter) return false;
@@ -753,16 +830,7 @@ function findBackingRules(srcZone, dstZone, actionFilter = null) {
     if (!onSrc) return false;
     const dl = r.dst.toLowerCase();
     if (dstZone === 'any') return dl === 'any' || dl === '*';
-    if (dl === 'any' || dl === 'rfc1918' || dl === dstZone.toLowerCase() || dl === dstZone.toLowerCase() + 'ip') return true;
-    // Check if destination alias resolves into dstZone subnet
-    const z = zoneObj(dstZone);
-    if (z && z.cidr) {
-      const prefix3 = z.cidr.split('.').slice(0, 3).join('.') + '.';
-      if (r.dst.startsWith(prefix3)) return true;
-      const expanded = expandAliasValues(r.dst);
-      if (expanded.some(v => v.startsWith(prefix3))) return true;
-    }
-    return false;
+    return dl === 'any' || dl === 'rfc1918' || dl === dstZone.toLowerCase() || dl === dstZone.toLowerCase() + 'ip';
   });
 }
 
@@ -873,15 +941,29 @@ async function loadCurrent() {
 
 function renderAll() {
   window.BUNDLE = BUNDLE;
+  syncThemeButton();
+  updateGeoDemoBanner();
   const { snapshot: s, audit: a, matrix: m, graph: g } = BUNDLE;
-  document.getElementById('hdrMeta').textContent = `${s.hostname} • ${s.platform.toUpperCase()} • ${s.source}`;
+  document.getElementById('hdrMeta').textContent = `${s.hostname} · ${s.platform.toUpperCase()} · ${s.source}`;
+  const sampleTag = document.getElementById('sampleDataTag');
+  if (sampleTag) sampleTag.classList.toggle('hidden', !(s.source || '').startsWith('fixture:'));
+  const hdrSel = document.getElementById('hdrSnapSelect');
+  if (hdrSel && BUNDLE.snapshot_id) hdrSel.value = String(BUNDLE.snapshot_id);
   const scoreEl = document.getElementById('kScore');
   scoreEl.textContent = `${a.score}/100 (${a.findings.length})`;
   scoreEl.style.color = a.score >= 85 ? 'var(--emerald)' : a.score >= 60 ? 'var(--amber)' : 'var(--rose)';
   document.getElementById('kRules').textContent = `${a.enabled_rules}/${a.total_rules}`;
   document.getElementById('kIfaces').textContent = s.interfaces.length;
   document.getElementById('kAliases').textContent = `${Object.keys(s.aliases).length} / ${s.nat_rules.length}`;
-  document.getElementById('kStates').textContent = s.active_states != null ? s.active_states.toLocaleString() : 'XML';
+  const statesPill = document.getElementById('kStatesPill');
+  if (statesPill) {
+    if (s.active_states != null) {
+      document.getElementById('kStates').textContent = s.active_states.toLocaleString();
+      statesPill.classList.remove('hidden');
+    } else {
+      statesPill.classList.add('hidden');
+    }
+  }
 
   // Friendly interface dropdowns
   const ifaces = s.interfaces.length ? s.interfaces : [{ id: 'wan', name: 'WAN' }, { id: 'lan', name: 'LAN' }];
@@ -991,11 +1073,16 @@ function renderSimPresets() {
     const n = s.nat_rules[0];
     presets.push({ label: `WAN NAT :${n.dst_port || 443} (${n.description || 'Port Forward'})`, iface: n.interface, src: '8.8.8.8', dst: sampleIpForZone('wan'), proto: n.protocol || 'tcp', port: parseInt(n.dst_port || '443', 10) });
   } else {
-    presets.push({ label: 'WAN → Firewall :443', iface: 'wan', src: '10.0.0.25', dst: '10.0.0.58', proto: 'tcp', port: 443 });
+    presets.push({ label: 'WAN → Firewall :443', iface: 'wan', src: '198.51.100.25', dst: sampleIpForZone('wan'), proto: 'tcp', port: 443 });
     presets.push({ label: 'LAN → Internet :443', iface: 'lan', src: sampleIpForZone('lan'), dst: '1.1.1.1', proto: 'tcp', port: 443 });
   }
   el.innerHTML = presets.map((p, idx) => `<button class="btn" style="justify-content:flex-start; font-size:11.5px; text-align:left;" onclick="applySimPresetIdx(${idx})">▶ ${escHtml(p.label)}</button>`).join('');
   window._SIM_PRESETS = presets;
+  // Auto-seed inputs and run first preset once so Packet Tester never opens blank
+  if (presets.length > 0 && !window._SIM_INITIALIZED) {
+    window._SIM_INITIALIZED = true;
+    applySimPreset(presets[0]);
+  }
 }
 
 function applySimPresetIdx(idx) {
@@ -1552,6 +1639,11 @@ async function loadSnapshots() {
   const opts = SNAP_LIST.map(s => `<option value="${s.id}">#${s.id} ${escHtml(s.hostname)} (${s.rule_count} rules)</option>`).join('');
   document.getElementById('diffA').innerHTML = opts;
   document.getElementById('diffB').innerHTML = opts;
+  const hdrSel = document.getElementById('hdrSnapSelect');
+  if (hdrSel) {
+    hdrSel.innerHTML = opts;
+    if (BUNDLE?.snapshot_id) hdrSel.value = String(BUNDLE.snapshot_id);
+  }
   if (SNAP_LIST.length > 1) {
     document.getElementById('diffA').value = SNAP_LIST[1].id;
     document.getElementById('diffB').value = SNAP_LIST[0].id;

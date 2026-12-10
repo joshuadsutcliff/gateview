@@ -223,7 +223,16 @@ function renderGeo2D() {
     </path>`;
   });
 
-  // Country interactive markers
+  // Country interactive markers with simple bounding-box label collision culling
+  const placedLabels = [{ x: home.x, y: home.y + 18, w: 68, h: 18 }];
+  const canPlaceLabel = (x, y, w = 44, h = 14) => {
+    for (const b of placedLabels) {
+      if (Math.abs(x - b.x) < (w + b.w) / 2 && Math.abs(y - b.y) < (h + b.h) / 2) return false;
+    }
+    placedLabels.push({ x, y, w, h });
+    return true;
+  };
+
   (GEO_STATE.data.countries || []).forEach(c => {
     const p = proj2D(c.lat, c.lon, W, H);
     const f = flowMap[c.code];
@@ -231,11 +240,12 @@ function renderGeo2D() {
     const r = f ? Math.min(10, 5.5 + Math.log2(f.pass_count + f.block_count + 1)) : 4;
     const fill = isBlocked ? '#fb7185' : f ? (f.block_count > f.pass_count ? '#fb7185' : '#34d399') : '#475569';
     const stroke = isBlocked ? '#fff' : fill;
+    const showLabel = (f || isBlocked) && canPlaceLabel(p.x, p.y - r - 8);
     html += `<g transform="translate(${p.x.toFixed(1)},${p.y.toFixed(1)})" style="cursor:pointer" onclick="toggleCountryBlock('${escJs(c.code)}')">
       ${isBlocked ? `<circle r="${r + 5}" fill="rgba(251,113,133,0.22)" stroke="#fb7185" stroke-width="1"/>` : ''}
       <circle r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${isBlocked ? 1.6 : 1}"/>
-      ${(f || isBlocked) ? `<text y="${-r - 5}" text-anchor="middle" fill="${isBlocked ? '#fda4af' : '#cbd5e1'}" font-size="9.5" font-weight="700" font-family="monospace">${escHtml(c.code)}${f ? ' (' + (f.pass_count + f.block_count) + ')' : ''}</text>` : ''}
-      <title>Click to toggle block: ${escHtml(c.name)} (${escHtml(c.code)})${f ? ` — ${f.pass_count} pass / ${f.block_count} block` : ''}</title>
+      ${showLabel ? `<text y="${-r - 5}" text-anchor="middle" fill="${isBlocked ? '#fda4af' : 'var(--text)'}" font-size="9.5" font-weight="700" font-family="monospace">${escHtml(c.code)}${f ? ' (' + (f.pass_count + f.block_count) + ')' : ''}</text>` : ''}
+      <title>${escHtml(c.name)} (${escHtml(c.code)})${f ? `: ${f.pass_count} allowed, ${f.block_count} blocked` : ''}. Click to stage block.</title>
     </g>`;
   });
 
@@ -409,17 +419,15 @@ function renderGeoLogs() {
   });
 
   tbody.innerHTML = events.map(ev => {
-    const blockedBadge = GEO_STATE.blocked.has(ev.country_code) ? ' <span class="chip" style="color:var(--rose);">GEO-BLK</span>' : '';
+    const blockedBadge = GEO_STATE.blocked.has(ev.country_code) ? ' <span class="chip" style="color:var(--rose);">BLK</span>' : '';
     return `<tr>
       <td><span class="badge b-${escHtml(ev.action)}">${escHtml(ev.action)}</span></td>
-      <td>${escHtml(ev.interface)}</td>
       <td>${escHtml(ev.country_code)}${blockedBadge}</td>
-      <td>${escHtml(ev.src_ip)}</td>
-      <td>${escHtml(ev.dst_ip)}:${escHtml(ev.dst_port || '*')}</td>
-      <td style="font-family:var(--sans); color:var(--muted);">${escHtml(ev.rule_label || '-')}</td>
-      <td><button class="btn" style="padding:2px 7px; font-size:10.5px;" onclick="explainLogEvent('${escJs(ev.interface)}','${escJs(ev.src_ip)}','${escJs(ev.dst_ip)}','${escJs(ev.protocol)}','${escJs(ev.dst_port)}')">Explain</button></td>
+      <td style="font-size:11px; line-height:1.35;"><div>${escHtml(ev.src_ip)}</div><div style="color:var(--muted);">→ ${escHtml(ev.dst_ip)}:${escHtml(ev.dst_port || '*')}</div></td>
+      <td style="font-family:var(--sans); color:var(--muted); font-size:11.5px; word-break:break-word;">${escHtml(ev.rule_label || '-')}</td>
+      <td><button class="btn" style="padding:2px 7px; font-size:10.5px;" onclick="explainLogEvent('${escJs(ev.interface)}','${escJs(ev.src_ip)}','${escJs(ev.dst_ip)}','${escJs(ev.protocol)}','${escJs(ev.dst_port)}')">Trace</button></td>
     </tr>`;
-  }).join('') || `<tr><td colspan="7" style="color:var(--muted); text-align:center; padding:18px;">No matching traffic events.</td></tr>`;
+  }).join('') || `<tr><td colspan="5" style="color:var(--muted); text-align:center; padding:18px;">No events match the filter. Clear search or switch action filter to All.</td></tr>`;
 }
 
 function explainLogEvent(iface, src, dst, proto, port) {

@@ -253,6 +253,8 @@ pub struct MatrixCell {
     pub block_rules: usize,
     pub ports: Vec<String>,
     pub packets: u64,
+    #[serde(default)]
+    pub backing_rule_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

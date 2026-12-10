@@ -146,11 +146,9 @@ pub fn audit_snapshot_with_profile(
                     sev,
                     &rule.id,
                     &rule.interface,
-                    format!("Shadowed {:?} rule (unreachable)", rule.action),
+                    format!("Unreachable {:?} rule (#{})", rule.action, rule.order),
                     format!(
-                        "Rule #{} ({}) is completely shadowed by {} #{} ({}).",
-                        rule.order,
-                        rule_label(rule),
+                        "Never evaluated: {} #{} ({}) matches first with quick.",
                         scope_note,
                         earlier.order,
                         rule_label(earlier)
@@ -203,18 +201,20 @@ pub fn audit_snapshot_with_profile(
     }
 
     let mut penalty: u32 = 0;
+    let mut info_penalty: u32 = 0;
     for f in &findings {
         if f.accepted {
             continue;
         }
-        penalty += match f.severity {
-            Severity::Critical => 30,
-            Severity::High => 15,
-            Severity::Medium => 7,
-            Severity::Low => 3,
-            Severity::Info => 1,
-        };
+        match f.severity {
+            Severity::Critical => penalty += 30,
+            Severity::High => penalty += 15,
+            Severity::Medium => penalty += 7,
+            Severity::Low => penalty += 3,
+            Severity::Info => info_penalty = (info_penalty + 1).min(10),
+        }
     }
+    penalty += info_penalty;
     let score = 100u8.saturating_sub(penalty.min(100) as u8);
 
     AuditReport {

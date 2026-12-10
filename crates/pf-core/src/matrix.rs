@@ -38,6 +38,7 @@ pub fn build_zone_matrix(snap: &FirewallSnapshot) -> ZoneMatrix {
             let mut allow_all = false;
             let mut ports = BTreeSet::new();
             let mut packets = 0u64;
+            let mut backing_rule_ids = Vec::new();
 
             for r in &ordered_rules {
                 let on_src = (r.floating && r.interface == "floating")
@@ -65,6 +66,7 @@ pub fn build_zone_matrix(snap: &FirewallSnapshot) -> ZoneMatrix {
                 match r.action {
                     RuleAction::Pass => {
                         pass_rules += 1;
+                        backing_rule_ids.push(r.id.clone());
                         if let Some(p) = &r.dst_port {
                             ports.insert(format!("{}/{}", r.protocol, p));
                         } else if r.protocol.eq_ignore_ascii_case("any") {
@@ -79,6 +81,7 @@ pub fn build_zone_matrix(snap: &FirewallSnapshot) -> ZoneMatrix {
                     }
                     RuleAction::Block | RuleAction::Reject => {
                         block_rules += 1;
+                        backing_rule_ids.push(r.id.clone());
                         if r.quick && covers_all_src && covers_all_dst && covers_all_proto_port {
                             break; // Terminal quick block-all: lower rules are shadowed for this zone pair
                         }
@@ -105,6 +108,7 @@ pub fn build_zone_matrix(snap: &FirewallSnapshot) -> ZoneMatrix {
                 block_rules,
                 ports: ports.into_iter().take(6).collect(),
                 packets,
+                backing_rule_ids,
             });
         }
     }
@@ -194,10 +198,13 @@ pub fn build_topology_graph(snap: &FirewallSnapshot, _matrix: &ZoneMatrix) -> To
         let target_zones: Vec<String> = if dst_lower == "any" || dst_lower == "*" || dst_lower == "0.0.0.0/0" {
             vec!["any".to_string()]
         } else if dst_lower == "rfc1918" {
-            // Keep RFC1918 isolation clean: link to a summary target only if not already noisy,
-            // or map to "lan" as representative internal target? Better: skip 7x fan-out on RFC1918
-            // and attach a single explicit block edge to "lan" (or skip self) only for untrusted zones.
-            vec!["lan".to_string()]
+            // Map RFC1918 rules to all non-WAN internal zones so isolation blocks
+            // targeting SERVERS/MGMT/MEDIA are visible instead of collapsing to LAN only.
+            iface_ids
+                .iter()
+                .filter(|z| !z.eq_ignore_ascii_case("wan"))
+                .cloned()
+                .collect()
         } else {
             iface_ids
                 .iter()
