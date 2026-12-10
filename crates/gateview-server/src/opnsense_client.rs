@@ -278,3 +278,143 @@ pub async fn push_geoip_alias_to_opnsense(
 
     Ok(res_json)
 }
+
+pub async fn fetch_geoip_alias_countries(
+    base_url: &str,
+    api_key: &str,
+    api_secret: &str,
+    insecure_tls: bool,
+) -> Option<Vec<String>> {
+    let base = base_url.trim_end_matches('/');
+    let auth_hdr = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{api_key}:{api_secret}"))
+    );
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(insecure_tls)
+        .timeout(Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let uuid = get_json(
+        &client,
+        &format!("{base}/api/firewall/alias/getAliasUUID/Gateview_GeoIP_Block"),
+        &auth_hdr,
+        insecure_tls,
+    )
+    .await
+    .ok()
+    .and_then(|v| v.get("uuid").and_then(|u| u.as_str()).map(|s| s.to_string()))
+    .filter(|s| !s.is_empty())?;
+
+    let item = get_json(
+        &client,
+        &format!("{base}/api/firewall/alias/getItem/{uuid}"),
+        &auth_hdr,
+        insecure_tls,
+    )
+    .await
+    .ok()?;
+    let content = item
+        .get("alias")
+        .and_then(|a| a.get("content"))
+        .and_then(|c| c.as_object())?;
+    let mut selected: Vec<String> = content
+        .iter()
+        .filter_map(|(k, v)| {
+            let is_sel = v
+                .get("selected")
+                .and_then(|s| s.as_i64().or_else(|| s.as_str().and_then(|x| x.parse().ok())))
+                .unwrap_or(0)
+                == 1;
+            if is_sel && k.len() == 2 {
+                Some(k.to_uppercase())
+            } else {
+                None
+            }
+        })
+        .collect();
+    selected.sort();
+    Some(selected)
+}
+
+pub async fn push_geoip_wan_block_rule_to_opnsense(
+    base_url: &str,
+    api_key: &str,
+    api_secret: &str,
+    insecure_tls: bool,
+) -> Result<Value, String> {
+    let base = base_url.trim_end_matches('/');
+    let auth_hdr = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{api_key}:{api_secret}"))
+    );
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(insecure_tls)
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let rule_desc = "Gateview: Block staged Geo-IP countries on WAN";
+    let rule_body = serde_json::json!({
+        "rule": {
+            "enabled": "1",
+            "action": "block",
+            "quick": "1",
+            "interface": "wan",
+            "direction": "in",
+            "source_net": "Gateview_GeoIP_Block",
+            "destination_net": "any",
+            "log": "1",
+            "description": rule_desc
+        }
+    });
+
+    // Check if our managed WAN block rule already exists
+    let existing_uuid = fetch_paginated(
+        &client,
+        base,
+        "/api/firewall/filter/searchRule",
+        &auth_hdr,
+        insecure_tls,
+    )
+    .await
+    .ok()
+    .and_then(|v| {
+        v.get("rows").and_then(|r| r.as_array()).and_then(|rows| {
+            rows.iter().find_map(|row| {
+                let desc = row.get("description").and_then(|d| d.as_str()).unwrap_or("");
+                let src = row.get("source_net").and_then(|s| s.as_str()).unwrap_or("");
+                if desc == rule_desc || src == "Gateview_GeoIP_Block" {
+                    row.get("uuid").and_then(|u| u.as_str()).map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+    })
+    .filter(|s| !s.is_empty());
+
+    let url = if let Some(uuid) = existing_uuid {
+        format!("{base}/api/firewall/filter/setRule/{uuid}")
+    } else {
+        format!("{base}/api/firewall/filter/addRule")
+    };
+
+    let resp = client
+        .post(&url)
+        .header("Authorization", &auth_hdr)
+        .json(&rule_body)
+        .send()
+        .await
+        .map_err(|e| format_request_error(&url, &e, insecure_tls))?;
+    let res_json: Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({"result": "ok"}));
+
+    let _ = client
+        .post(&format!("{base}/api/firewall/filter/apply"))
+        .header("Authorization", &auth_hdr)
+        .json(&serde_json::json!({}))
+        .send()
+        .await;
+
+    Ok(res_json)
+}

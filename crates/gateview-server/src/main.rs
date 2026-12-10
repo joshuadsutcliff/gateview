@@ -28,6 +28,7 @@ use std::time::Duration;
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const TOPOLOGY_JS: &str = include_str!("../../../web/topology.js");
+const WORLD_110M_JS: &str = include_str!("../../../web/world-110m.js");
 const GEOIP_JS: &str = include_str!("../../../web/geoip.js");
 const SAMPLE_XML: &str = include_str!("../../../fixtures/opnsense-sample.xml");
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
@@ -37,6 +38,7 @@ struct AppState {
     active_id: Mutex<i64>,
     active: Mutex<FirewallSnapshot>,
     csrf_token: String,
+    geoip_resolver: geoip::GeoIpResolver,
 }
 
 #[derive(Serialize)]
@@ -106,6 +108,16 @@ struct GeoIpBlocklistReq {
 struct GeoIpPushReq {
     countries: Vec<String>,
     dry_run: Option<bool>,
+    push_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct GeoIpPushDiff {
+    diff_source: String,
+    existing: Vec<String>,
+    added: Vec<String>,
+    removed: Vec<String>,
+    unchanged: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -443,11 +455,16 @@ async fn main() {
     let initial_id = db
         .insert_with_xml(&initial_snap, "Homelab", initial_raw_xml)
         .unwrap_or(1);
+    let geoip_resolver = geoip::GeoIpResolver::load_default();
+    if let Some(ref p) = geoip_resolver.status().path {
+        println!("Loaded local GeoIP MMDB from {p}");
+    }
     let state = Arc::new(AppState {
         db: Mutex::new(db),
         active_id: Mutex::new(initial_id),
         active: Mutex::new(initial_snap),
         csrf_token,
+        geoip_resolver,
     });
 
     // Background scheduled polling task (checks every 60s)
@@ -481,6 +498,7 @@ async fn main() {
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/topology.js", get(serve_topology_js))
+        .route("/world-110m.js", get(serve_world_110m_js))
         .route("/geoip.js", get(serve_geoip_js))
         .route("/api/snapshot", get(get_snapshot))
         .merge(upload_route)
@@ -489,6 +507,7 @@ async fn main() {
         .route("/api/whatif", post(run_whatif))
         .route("/api/xml/export", post(export_patched_xml))
         .route("/api/live/traffic", get(get_live_traffic))
+        .route("/api/geoip/traffic", get(get_live_traffic))
         .route("/api/geoip/blocklist", get(get_geoip_blocklist).put(put_geoip_blocklist))
         .route("/api/geoip/push-opnsense", post(push_geoip_opnsense))
         .route("/api/snapshots", get(list_snapshots))
@@ -566,6 +585,16 @@ async fn serve_topology_js() -> impl IntoResponse {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         TOPOLOGY_JS,
+    )
+}
+
+async fn serve_world_110m_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        WORLD_110M_JS,
     )
 }
 
@@ -1288,58 +1317,84 @@ async fn get_live_traffic(
     let now_iso = Utc::now().to_rfc3339();
 
     let mut live_connected = false;
+    let mut fallback_reason: Option<String> = None;
     let mut events: Vec<geoip::TrafficEvent> = Vec::new();
 
     if !force_demo {
         // Attempt live log fetch from first configured fleet target
-        let target_opt = st.db.lock().unwrap().list_targets().ok().and_then(|v| v.into_iter().next());
+        let target_opt = st
+            .db
+            .lock()
+            .unwrap()
+            .list_targets()
+            .ok()
+            .and_then(|v| v.into_iter().next());
         if let Some(t) = target_opt {
-            if let Ok((k, s)) = opnsense_client::load_key_file(&t.key_file) {
-                if let Ok(raw_logs) = opnsense_client::fetch_live_filter_logs(&t.url, &k, &s, t.insecure_tls).await {
-                    live_connected = true;
-                    for item in raw_logs.iter().take(120) {
-                        let action = item.get("action").and_then(|x| x.as_str()).unwrap_or("block").to_lowercase();
-                        let dir = item.get("dir").and_then(|x| x.as_str()).unwrap_or("in").to_lowercase();
-                        let iface = item.get("interface").and_then(|x| x.as_str()).unwrap_or("wan").to_string();
-                        let proto = item.get("protoname").and_then(|x| x.as_str()).unwrap_or("tcp").to_lowercase();
-                        let src = item.get("src").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        let dst = item.get("dst").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        let dst_port = item.get("dstport").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        let label = item.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        let ts = item.get("__timestamp__").and_then(|x| x.as_str()).unwrap_or(&now_iso).to_string();
-                        let ext_ip = if dir == "out" { &dst } else { &src };
-                        let geo = geoip::lookup_ip(ext_ip);
-                        events.push(geoip::TrafficEvent {
-                            timestamp: ts,
-                            action,
-                            direction: dir,
-                            interface: iface,
-                            protocol: proto,
-                            src_ip: src,
-                            dst_ip: dst,
-                            dst_port,
-                            rule_label: label,
-                            country_code: geo.code,
-                            country_name: geo.name,
-                            continent: geo.continent,
-                            lat: geo.lat,
-                            lon: geo.lon,
-                        });
+            match opnsense_client::load_key_file(&t.key_file) {
+                Ok((k, s)) => match opnsense_client::fetch_live_filter_logs(&t.url, &k, &s, t.insecure_tls).await {
+                    Ok(raw_logs) => {
+                        live_connected = true;
+                        for item in raw_logs.iter().take(120) {
+                            let action = item.get("action").and_then(|x| x.as_str()).unwrap_or("block").to_lowercase();
+                            let dir = item.get("dir").and_then(|x| x.as_str()).unwrap_or("in").to_lowercase();
+                            let iface = item.get("interface").and_then(|x| x.as_str()).unwrap_or("wan").to_string();
+                            let proto = item.get("protoname").and_then(|x| x.as_str()).unwrap_or("tcp").to_lowercase();
+                            let src = item.get("src").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let dst = item.get("dst").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let dst_port = item.get("dstport").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let label = item.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let ts = item.get("__timestamp__").and_then(|x| x.as_str()).unwrap_or(&now_iso).to_string();
+                            let ext_ip = if dir == "out" { &dst } else { &src };
+                            let geo = st.geoip_resolver.lookup_ip(ext_ip);
+                            events.push(geoip::TrafficEvent {
+                                timestamp: ts,
+                                action,
+                                direction: dir,
+                                interface: iface,
+                                protocol: proto,
+                                src_ip: src,
+                                dst_ip: dst,
+                                dst_port,
+                                rule_label: label,
+                                country_code: geo.code,
+                                country_name: geo.name,
+                                continent: geo.continent,
+                                lat: geo.lat,
+                                lon: geo.lon,
+                                asn: String::new(),
+                            });
+                        }
                     }
+                    Err(e) => {
+                        fallback_reason = Some(format!("OPNsense live log fetch failed ({e}); showing synthetic RFC 5737 demo traffic."));
+                    }
+                },
+                Err(e) => {
+                    fallback_reason = Some(format!("OPNsense key file unavailable ({e}); showing synthetic RFC 5737 demo traffic."));
                 }
             }
+        } else {
+            fallback_reason = Some("No OPNsense firewall target configured; showing synthetic RFC 5737 demo traffic.".to_string());
         }
     }
 
-    // If demo mode requested or live lab only has private LAN logs, include demo traffic when demo=1
-    if force_demo || (events.is_empty() && !live_connected) {
+    let is_demo = force_demo || !live_connected;
+    if is_demo {
         events = geoip::generate_demo_traffic(&now_iso);
     }
 
     let flows = geoip::aggregate_by_country(&events);
+    let unknown_count = geoip::count_unknown_events(&events);
+    let source_mode = if is_demo { "demo" } else { "live" };
+
     Ok(Json(serde_json::json!({
+        "source_mode": source_mode,
         "live_connected": live_connected,
-        "demo_mode": force_demo || !live_connected,
+        "demo_mode": is_demo,
+        "fallback_reason": fallback_reason,
+        "fetched_at": now_iso,
+        "mmdb_status": st.geoip_resolver.status(),
+        "unknown_count": unknown_count,
         "events": events,
         "flows_by_country": flows,
         "blocked_countries": blocked,
@@ -1347,6 +1402,88 @@ async fn get_live_traffic(
             "code": c.0, "name": c.1, "continent": c.2, "lat": c.3, "lon": c.4
         })).collect::<Vec<_>>()
     })))
+}
+
+fn compute_geoip_diff(existing: &[String], desired: &[String], diff_source: &str) -> GeoIpPushDiff {
+    let mut existing_norm: Vec<String> = existing
+        .iter()
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| s.len() == 2)
+        .collect();
+    existing_norm.sort();
+    existing_norm.dedup();
+
+    let mut desired_norm: Vec<String> = desired
+        .iter()
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| s.len() == 2)
+        .collect();
+    desired_norm.sort();
+    desired_norm.dedup();
+
+    let added = desired_norm
+        .iter()
+        .filter(|c| !existing_norm.contains(c))
+        .cloned()
+        .collect();
+    let removed = existing_norm
+        .iter()
+        .filter(|c| !desired_norm.contains(c))
+        .cloned()
+        .collect();
+    let unchanged = desired_norm
+        .iter()
+        .filter(|c| existing_norm.contains(c))
+        .cloned()
+        .collect();
+
+    GeoIpPushDiff {
+        diff_source: diff_source.to_string(),
+        existing: existing_norm,
+        added,
+        removed,
+        unchanged,
+    }
+}
+
+fn build_opnsense_geoip_snippet(codes: &[String], push_mode: &str) -> String {
+    let alias_payload = serde_json::json!({
+        "alias": {
+            "enabled": "1",
+            "name": "Gateview_GeoIP_Block",
+            "type": "geoip",
+            "content": codes.join("\n"),
+            "description": "Managed by Gateview Geo-IP Country Blocker"
+        }
+    });
+    let mut out = format!(
+        "# 1. OPNsense Geo-IP Alias (POST /api/firewall/alias/addItem or setItem/{{uuid}})\n{}\n# Then POST /api/firewall/alias/reconfigure\n",
+        serde_json::to_string_pretty(&alias_payload).unwrap_or_default()
+    );
+    if push_mode == "alias_and_rule" {
+        let rule_payload = serde_json::json!({
+            "rule": {
+                "enabled": "1",
+                "action": "block",
+                "quick": "1",
+                "interface": "wan",
+                "direction": "in",
+                "source_net": "Gateview_GeoIP_Block",
+                "destination_net": "any",
+                "log": "1",
+                "description": "Gateview: Block staged Geo-IP countries on WAN"
+            }
+        });
+        out.push_str(&format!(
+            "\n# 2. OPNsense WAN Inbound Block Rule (POST /api/firewall/filter/addRule)\n{}\n# Then POST /api/firewall/filter/apply\n",
+            serde_json::to_string_pretty(&rule_payload).unwrap_or_default()
+        ));
+    } else {
+        out.push_str(
+            "\n# Note: push_mode is 'alias_only'. Bind 'Gateview_GeoIP_Block' as the Source in a WAN Block rule in OPNsense, or switch scope to 'Alias + WAN Block Rule'.\n",
+        );
+    }
+    out
 }
 
 async fn get_geoip_blocklist(
@@ -1383,12 +1520,18 @@ async fn push_geoip_opnsense(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     check_csrf(&st, &headers)?;
     let dry_run = req.dry_run.unwrap_or(true);
-    let codes: Vec<String> = req
+    let push_mode = match req.push_mode.as_deref() {
+        Some("alias_and_rule") => "alias_and_rule",
+        _ => "alias_only",
+    };
+    let mut codes: Vec<String> = req
         .countries
         .iter()
         .map(|s| s.trim().to_uppercase())
         .filter(|s| s.len() == 2)
         .collect();
+    codes.sort();
+    codes.dedup();
 
     let preview_alias = serde_json::json!({
         "alias": {
@@ -1413,26 +1556,64 @@ async fn push_geoip_opnsense(
         }
     });
 
-    if dry_run {
-        return Ok(Json(serde_json::json!({
-            "dry_run": true,
-            "countries": codes,
-            "preview_alias": preview_alias,
-            "preview_rule": preview_rule
-        })));
-    }
-
-    let target = st
+    let target_opt = st
         .db
         .lock()
         .unwrap()
         .list_targets()
         .ok()
-        .and_then(|v| v.into_iter().next())
+        .and_then(|v| v.into_iter().next());
+
+    let mut live_existing: Option<Vec<String>> = None;
+    if let Some(ref t) = target_opt {
+        if let Ok((k, s)) = opnsense_client::load_key_file(&t.key_file) {
+            live_existing = opnsense_client::fetch_geoip_alias_countries(&t.url, &k, &s, t.insecure_tls).await;
+        }
+    }
+
+    let (diff_source, baseline) = if let Some(remote) = live_existing {
+        ("live_opnsense_alias", remote)
+    } else {
+        // Compare against active snapshot's Gateview_GeoIP_Block alias if present, else empty baseline
+        let snap_existing = st
+            .active
+            .lock()
+            .unwrap()
+            .aliases
+            .get("Gateview_GeoIP_Block")
+            .map(|a| a.values.clone())
+            .unwrap_or_default();
+        if snap_existing.is_empty() {
+            ("new_alias", Vec::new())
+        } else {
+            ("snapshot_alias", snap_existing)
+        }
+    };
+
+    let diff = compute_geoip_diff(&baseline, &codes, diff_source);
+    let snippet = build_opnsense_geoip_snippet(&codes, push_mode);
+
+    if dry_run {
+        return Ok(Json(serde_json::json!({
+            "dry_run": true,
+            "push_mode": push_mode,
+            "will_push_alias": true,
+            "will_push_rule": push_mode == "alias_and_rule",
+            "target_configured": target_opt.is_some(),
+            "target_url": target_opt.as_ref().map(|t| t.url.clone()),
+            "countries": codes,
+            "diff": diff,
+            "preview_alias": preview_alias,
+            "preview_rule": if push_mode == "alias_and_rule" { Some(preview_rule) } else { None },
+            "opnsense_snippet": snippet
+        })));
+    }
+
+    let target = target_opt
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "No OPNsense fleet target configured".into()))?;
     let (key, secret) = opnsense_client::load_key_file(&target.key_file)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let res = opnsense_client::push_geoip_alias_to_opnsense(
+    let alias_res = opnsense_client::push_geoip_alias_to_opnsense(
         &target.url,
         &key,
         &secret,
@@ -1442,11 +1623,32 @@ async fn push_geoip_opnsense(
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
 
+    let rule_res = if push_mode == "alias_and_rule" {
+        Some(
+            opnsense_client::push_geoip_wan_block_rule_to_opnsense(
+                &target.url,
+                &key,
+                &secret,
+                target.insecure_tls,
+            )
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?,
+        )
+    } else {
+        None
+    };
+
     Ok(Json(serde_json::json!({
         "dry_run": false,
+        "push_mode": push_mode,
+        "will_push_alias": true,
+        "will_push_rule": push_mode == "alias_and_rule",
         "target": target.url,
         "countries": codes,
-        "opnsense_response": res
+        "diff": diff,
+        "opnsense_response": alias_res,
+        "opnsense_rule_response": rule_res,
+        "opnsense_snippet": snippet
     })))
 }
 
@@ -1463,5 +1665,24 @@ mod tests {
         let res = compute_whatif(&snap, modified, &ComplianceProfile::Standard, &[], "2026-12-05");
         assert!(res.score_after > res.score_before);
         assert!(res.findings_resolved.iter().any(|f| f.code == "SHADOWED_RULE"));
+    }
+
+    #[test]
+    fn geoip_diff_and_snippet_reflect_push_mode() {
+        let existing = vec!["ru".to_string(), "cn".to_string()];
+        let desired = vec!["CN".to_string(), "KP".to_string(), "KP".to_string()];
+        let diff = compute_geoip_diff(&existing, &desired, "snapshot_alias");
+        assert_eq!(diff.added, vec!["KP"]);
+        assert_eq!(diff.removed, vec!["RU"]);
+        assert_eq!(diff.unchanged, vec!["CN"]);
+
+        let alias_only = build_opnsense_geoip_snippet(&["CN".into(), "KP".into()], "alias_only");
+        assert!(alias_only.contains("Gateview_GeoIP_Block"));
+        assert!(alias_only.contains("alias_only"));
+        assert!(!alias_only.contains("/api/firewall/filter/addRule"));
+
+        let alias_and_rule = build_opnsense_geoip_snippet(&["CN".into(), "KP".into()], "alias_and_rule");
+        assert!(alias_and_rule.contains("/api/firewall/filter/addRule"));
+        assert!(alias_and_rule.contains("/api/firewall/filter/apply"));
     }
 }

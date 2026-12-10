@@ -247,11 +247,88 @@
   .drawer-bg { position: fixed; inset: 0; background: rgba(4,7,12,0.65); z-index: 70; display: flex; justify-content: flex-end; }
   .drawer { width: min(720px, 94vw); height: 100%; background: #0e1524; border-left: 1px solid var(--border-hi); padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
 
-  .modal-bg { position: fixed; inset: 0; background: rgba(4, 7, 12, 0.78); backdrop-filter: blur(6px); display: grid; place-items: center; z-index: 90; }
-  .modal { width: min(520px, 92vw); background: #111827; border: 1px solid var(--border-hi); border-radius: 14px; padding: 20px; }
+  .modal-bg { position: fixed; inset: 0; background: rgba(4, 7, 12, 0.72); backdrop-filter: blur(6px); display: grid; place-items: center; z-index: 90; }
+  .modal { width: min(520px, 92vw); background: var(--surface-solid); color: var(--text); border: 1px solid var(--border-hi); border-radius: 14px; padding: 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.35); }
   .modal h3 { margin-bottom: 12px; font-size: 16px; }
   .dropzone { border: 2px dashed rgba(56,189,248,0.4); border-radius: 12px; padding: 28px; text-align: center; color: var(--muted); cursor: pointer; margin-bottom: 12px; }
   .dropzone:hover { background: rgba(56,189,248,0.06); color: var(--text); }
+
+  /* Geo-IP & Live Traffic Workspace */
+  .geo-status-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.3px; text-transform: uppercase;
+    border: 1px solid var(--border);
+  }
+  .geo-status-live { background: rgba(52, 211, 153, 0.14); color: var(--emerald); border-color: rgba(52, 211, 153, 0.42); }
+  .geo-status-demo { background: rgba(251, 191, 36, 0.15); color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+  .geo-status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+  .geo-notice {
+    flex-shrink: 0; padding: 6px 14px; font-size: 11.5px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--bg-sub); border-bottom: 1px solid var(--border); color: var(--muted);
+  }
+  .geo-notice code { font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+
+  .geo-staging-wrap {
+    flex-shrink: 0; background: var(--bg-sub); border-bottom: 1px solid var(--border);
+    padding: 8px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .geo-impact-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px;
+  }
+  .geo-country-strip {
+    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin;
+  }
+  .geo-cc-card {
+    flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7px;
+    background: var(--surface-solid); border: 1px solid var(--border); border-radius: 8px;
+    padding: 4px 8px; font-size: 11.5px; cursor: pointer; transition: border-color 0.14s ease, background 0.14s ease;
+  }
+  .geo-cc-card:hover { border-color: var(--border-hi); }
+  .geo-cc-card.filter-active { border-color: var(--cyan); box-shadow: 0 0 0 1px var(--cyan); }
+  .geo-cc-card.is-staged { border-color: var(--amber); background: rgba(251, 191, 36, 0.08); }
+  .geo-cc-meta { display: flex; flex-direction: column; line-height: 1.25; }
+  .geo-cc-title { font-weight: 700; font-family: var(--mono); font-size: 11px; display: flex; align-items: center; gap: 4px; }
+  .geo-cc-counts { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .geo-stage-btn {
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700; cursor: pointer; font-family: var(--mono);
+  }
+  .geo-stage-btn:hover { border-color: var(--amber); color: var(--amber); }
+  .geo-stage-btn.staged { background: rgba(251, 191, 36, 0.2); border-color: var(--amber); color: var(--amber); }
+
+  .geo-map-controls {
+    position: absolute; top: 10px; right: 12px; z-index: 10;
+    display: flex; align-items: center; gap: 4px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px;
+    backdrop-filter: blur(6px);
+  }
+  .geo-map-controls .btn { padding: 3px 8px; font-size: 11px; }
+  .geo-zoom-readout { font-family: var(--mono); font-size: 10.5px; color: var(--muted); min-width: 38px; text-align: center; }
+
+  #geoTooltip {
+    position: absolute; z-index: 25; pointer-events: none; width: 250px;
+    background: var(--surface-solid); color: var(--text); border: 1px solid var(--border-hi);
+    border-radius: 10px; padding: 10px 12px; font-size: 11.5px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32);
+  }
+  .geo-tt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .geo-tt-name { font-weight: 700; font-size: 12.5px; }
+  .geo-tt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 7px; }
+  .geo-tt-stat { background: var(--bg-sub); border: 1px solid var(--border); border-radius: 6px; padding: 4px 7px; font-family: var(--mono); }
+  .geo-tt-row { font-size: 10.5px; color: var(--muted); margin-top: 3px; font-family: var(--mono); word-break: break-word; }
+  .geo-tt-row strong { color: var(--text); font-family: var(--sans); }
+  .geo-tt-hint { margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--border); font-size: 10px; color: var(--muted); }
+
+  .geo-push-diff {
+    display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px; border-radius: 8px;
+    background: var(--bg-sub); border: 1px solid var(--border); margin-bottom: 10px; font-size: 11.5px;
+  }
+  .geo-push-pre {
+    background: var(--bg-input); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 12px; font-family: var(--mono); font-size: 11px;
+    max-height: 290px; overflow: auto; margin-bottom: 12px; white-space: pre-wrap; word-break: break-word;
+  }
 </style>
 </head>
 <body>
@@ -541,51 +618,88 @@
       <div class="subbar">
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
           <div class="pill-group" id="geoViewGroup">
-            <button class="pill active" onclick="setGeoView('split', this)">Split (Map + Logs)</button>
-            <button class="pill" onclick="setGeoView('map', this)">Map Only</button>
-            <button class="pill" onclick="setGeoView('logs', this)">Logs Only</button>
+            <button class="pill active" onclick="setGeoView('split', this)">Split</button>
+            <button class="pill" onclick="setGeoView('map', this)">Map</button>
+            <button class="pill" onclick="setGeoView('logs', this)">Logs</button>
           </div>
           <div class="pill-group" id="geoModeGroup">
-            <button class="pill active" onclick="setGeoMode('2d', this)">2D World Map</button>
+            <button class="pill active" onclick="setGeoMode('2d', this)">2D Map</button>
             <button class="pill" onclick="setGeoMode('3d', this)">3D Globe</button>
           </div>
-          <label style="font-size:11.5px; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
-            <input type="checkbox" id="geoDemoToggle" checked onchange="toggleGeoDemo(this.checked); updateGeoDemoBanner();" /> Demo Traffic
-          </label>
-          <span id="geoDemoBanner" class="sample-tag">Synthetic Demo Data</span>
-          <label style="font-size:11.5px; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
-            <input type="checkbox" id="geoPollToggle" onchange="toggleGeoPoll(this.checked)" /> Live Poll (5s)
-          </label>
+          <div class="pill-group" id="geoSourceGroup">
+            <button class="pill" data-src="live" onclick="setGeoSourceMode('live', this)">Live OPNsense</button>
+            <button class="pill active" data-src="demo" onclick="setGeoSourceMode('demo', this)">Demo (RFC 5737)</button>
+          </div>
+          <span id="geoSourceBadge" class="geo-status-pill geo-status-demo"><span class="geo-status-dot"></span><span>Synthetic Demo · RFC 5737</span></span>
+          <button class="btn" id="geoPollBtn" onclick="toggleGeoPoll()" title="Toggle 5-second auto-refresh" style="padding:4px 9px; font-size:11px;">Resume Poll (5s)</button>
+          <span id="geoFreshness" style="font-family:var(--mono); font-size:11px; color:var(--muted);">Updated --:--:--</span>
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
-          <button class="btn" onclick="previewOrPushGeoIp(true)">Preview Geo-IP Alias</button>
-          <button class="btn btn-primary" onclick="previewOrPushGeoIp(false)">Push Alias to OPNsense</button>
+          <button class="btn" onclick="openGeoPushModal(false)">Preview Push</button>
+          <button class="btn btn-primary" onclick="openGeoPushModal(true)">Push to OPNsense</button>
         </div>
       </div>
-      <div style="flex-shrink:0; padding:6px 14px; background:var(--bg-sub); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-        <div id="geoContinentBar" style="display:flex; gap:5px; flex-wrap:wrap;"></div>
-        <div id="geoImpactBar" style="font-size:11.5px;"></div>
+
+      <div id="geoNoticeBar" class="geo-notice hidden"></div>
+
+      <div class="geo-staging-wrap">
+        <div class="geo-impact-row">
+          <div id="geoImpactBar" style="min-width:0;"></div>
+          <div style="display:flex; gap:6px; align-items:center; flex-shrink:0;">
+            <button class="btn" id="geoUndoBtn" onclick="undoGeoStage()" disabled style="padding:3px 9px; font-size:11px;">Undo</button>
+            <button class="btn" id="geoClearBtn" onclick="clearGeoStage()" disabled style="padding:3px 9px; font-size:11px;">Clear Staged</button>
+          </div>
+        </div>
+        <div id="geoCountryBar" class="geo-country-strip"></div>
       </div>
+
       <div class="split">
         <div class="split-main" id="geoMapPane">
-          <div class="topo-wrap" style="display:flex; align-items:center; justify-content:center;">
-            <svg id="geoSvg" viewBox="0 0 1000 500" style="width:100%; height:100%; display:block;"></svg>
+          <div class="topo-wrap" id="geoCanvasWrap" style="display:flex; align-items:center; justify-content:center;">
+            <div class="geo-map-controls" id="geoMapControls">
+              <button class="btn hidden" id="geoSpinBtn" onclick="toggleGlobeSpin()" title="Toggle globe rotation">Pause Spin</button>
+              <button class="btn" onclick="zoomGeoView(0.8)" title="Zoom out">−</button>
+              <span id="geoZoomPct" class="geo-zoom-readout">100%</span>
+              <button class="btn" onclick="zoomGeoView(1.25)" title="Zoom in">+</button>
+              <button class="btn" onclick="resetGeoView()" title="Reset view">Reset</button>
+            </div>
+            <svg id="geoSvg" viewBox="0 0 1000 500" style="width:100%; height:100%; display:block; cursor:grab;"></svg>
             <canvas id="geoGlobeCanvas" class="hidden" style="width:100%; height:100%; cursor:grab;"></canvas>
+            <div id="geoTooltip" class="hidden"></div>
+          </div>
+          <div class="topo-legend">
+            <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center;">
+              <span><i class="dot" style="background:var(--emerald)"></i>Allowed traffic</span>
+              <span><i class="dot" style="background:var(--rose)"></i>Blocked traffic</span>
+              <span><i class="dot" style="background:transparent; border:2px solid var(--amber);"></i>Staged block</span>
+              <span><i class="dot" style="background:var(--cyan)"></i>Firewall</span>
+            </div>
+            <span>Wheel: zoom · Drag: pan/rotate · Hover: inspect · Click marker: stage block</span>
           </div>
         </div>
         <div class="splitter" id="geoSplitter" onmousedown="startSplitDrag(event, 'geoLogPane')"></div>
-        <aside class="split-side" id="geoLogPane" style="width:520px; padding:10px 12px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+        <aside class="split-side" id="geoLogPane" style="width:min(450px, 38vw); padding:10px 12px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
             <div class="pill-group" id="geoLogFilterGroup">
               <button class="pill active" onclick="setGeoLogFilter('all', this)">All</button>
               <button class="pill" onclick="setGeoLogFilter('pass', this)">Pass</button>
               <button class="pill" onclick="setGeoLogFilter('block', this)">Block</button>
+              <button class="pill" onclick="setGeoLogFilter('staged', this)">Staged</button>
             </div>
-            <input id="geoLogSearch" placeholder="Filter IP, country, port..." style="flex:1; min-width:140px;" oninput="renderGeoLogs()" />
+            <span id="geoCountryFilterChip" class="hidden"></span>
+            <input id="geoLogSearch" placeholder="Filter IP, country, port, ASN..." style="flex:1; min-width:130px; font-size:11.5px; padding:5px 8px;" oninput="renderGeoLogs()" />
           </div>
           <div style="flex:1; min-height:0; overflow:auto;">
             <table class="data" style="table-layout:fixed;">
-              <thead><tr><th style="width:60px;">Act</th><th style="width:54px;">Geo</th><th style="width:168px;">Flow</th><th>Rule</th><th style="width:58px;"></th></tr></thead>
+              <thead>
+                <tr>
+                  <th style="width:54px;">Act</th>
+                  <th style="width:66px;">Geo</th>
+                  <th style="width:152px;">Flow</th>
+                  <th>Rule</th>
+                  <th style="width:54px;"></th>
+                </tr>
+              </thead>
               <tbody id="geoLogTbody"></tbody>
             </table>
           </div>
@@ -611,10 +725,29 @@
 
 <!-- Geo-IP Push Preview Modal -->
 <div id="geoPushModal" class="modal-bg hidden" onclick="if(event.target===this) closeModal('geoPushModal')">
-  <div class="modal" style="width:min(620px,94vw);">
-    <h3>OPNsense Geo-IP Alias &amp; Rule Payload</h3>
-    <pre id="geoPushOutput" style="background:#070b12; border:1px solid var(--border); border-radius:8px; padding:12px; font-family:var(--mono); font-size:11.5px; max-height:360px; overflow:auto; color:var(--cyan); margin-bottom:12px;"></pre>
-    <div style="text-align:right;"><button class="btn" onclick="closeModal('geoPushModal')">Close</button></div>
+  <div class="modal" style="width:min(680px,94vw);">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+      <h3 style="margin:0;">OPNsense Geo-IP Push Preview</h3>
+      <span id="geoPushScopeBadge" class="chip" style="font-weight:700;">Alias Only</span>
+    </div>
+    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; font-size:12px;">
+      <span style="color:var(--muted); font-weight:600;">Push Scope:</span>
+      <div class="pill-group" id="geoPushModeGroup">
+        <button class="pill active" data-pmode="alias_only" onclick="setGeoPushMode('alias_only')">Alias Only (Gateview_GeoIP_Block)</button>
+        <button class="pill" data-pmode="alias_and_rule" onclick="setGeoPushMode('alias_and_rule')">Alias + WAN Block Rule</button>
+      </div>
+    </div>
+    <div id="geoPushDiffBox" class="geo-push-diff"></div>
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+      <span class="insp-sec" style="margin:0;">OPNsense API / Config Snippet</span>
+      <button class="btn" id="geoCopySnippetBtn" onclick="copyGeoPushSnippet()" style="padding:3px 9px; font-size:11px;">Copy Snippet</button>
+    </div>
+    <pre id="geoPushOutput" class="geo-push-pre"></pre>
+    <div id="geoPushStatusMsg" style="font-size:12px; margin-bottom:10px;"></div>
+    <div style="display:flex; justify-content:flex-end; gap:8px;">
+      <button class="btn" onclick="closeModal('geoPushModal')">Close</button>
+      <button class="btn btn-primary" id="geoExecutePushBtn" onclick="executeGeoIpPush()">Push to Live OPNsense</button>
+    </div>
   </div>
 </div>
 
@@ -720,6 +853,7 @@
 </div>
 
 <script src="/topology.js"></script>
+<script src="/world-110m.js"></script>
 <script src="/geoip.js"></script>
 <script>
 let BUNDLE = null;
@@ -746,11 +880,10 @@ function toggleTheme() {
   document.documentElement.setAttribute('data-theme', next);
   try { localStorage.setItem('gateview-theme', next); } catch(e) {}
   syncThemeButton();
+  if (typeof renderGeoMap === 'function') renderGeoMap();
 }
 function updateGeoDemoBanner() {
-  const cb = document.getElementById('geoDemoToggle');
-  const badge = document.getElementById('geoDemoBanner');
-  if (cb && badge) badge.classList.toggle('hidden', !cb.checked);
+  if (typeof renderGeoSourceState === 'function') renderGeoSourceState();
 }
 
 // Global keyboard shortcuts: Esc closes overlays, 1-6 switch tabs, '/' focuses current tab filter
