@@ -128,16 +128,29 @@ impl SnapshotDb {
             "ALTER TABLE snapshots ADD COLUMN client_name TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE snapshots ADD COLUMN raw_xml TEXT",
+            [],
+        );
         Ok(Self { conn })
     }
 
     pub fn insert(&self, snap: &FirewallSnapshot, client_name: &str) -> Result<i64, String> {
+        self.insert_with_xml(snap, client_name, None)
+    }
+
+    pub fn insert_with_xml(
+        &self,
+        snap: &FirewallSnapshot,
+        client_name: &str,
+        raw_xml: Option<&str>,
+    ) -> Result<i64, String> {
         let json = serde_json::to_string(snap).map_err(|e| e.to_string())?;
         let platform = format!("{:?}", snap.platform).to_lowercase();
         self.conn
             .execute(
-                "INSERT INTO snapshots (client_name, hostname, platform, source, captured_at, rule_count, iface_count, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO snapshots (client_name, hostname, platform, source, captured_at, rule_count, iface_count, payload_json, raw_xml)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     client_name.trim(),
                     snap.hostname,
@@ -146,11 +159,26 @@ impl SnapshotDb {
                     snap.captured_at,
                     snap.rules.len() as i64,
                     snap.interfaces.len() as i64,
-                    json
+                    json,
+                    raw_xml
                 ],
             )
             .map_err(|e| format!("SQLite insert failed: {e}"))?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn get_raw_xml(&self, id: i64) -> Result<Option<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT raw_xml FROM snapshots WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![id]).map_err(|e| e.to_string())?;
+        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let xml: Option<String> = row.get(0).map_err(|e| e.to_string())?;
+            Ok(xml.filter(|s| !s.trim().is_empty()))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn list(&self) -> Result<Vec<SnapshotSummary>, String> {

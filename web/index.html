@@ -1273,6 +1273,40 @@ async function whatIfMoveRule(ruleId, dir) {
   await evalWhatIf();
 }
 
+async function whatIfDeleteRule(ruleId) {
+  if (!WHATIF_RULES) return;
+  WHATIF_RULES = WHATIF_RULES.filter(x => x.id !== ruleId);
+  WHATIF_RULES.forEach((r, i) => { r.order = i + 1; });
+  await evalWhatIf();
+}
+
+async function exportPatchedXml() {
+  if (!WHATIF_RULES) return;
+  const res = await fetch('/api/xml/export', {
+    method: 'POST',
+    headers: csrfHeaders({'Content-Type':'application/json'}),
+    body: JSON.stringify({ rules: WHATIF_RULES }),
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    alert('XML export failed: ' + err);
+    return;
+  }
+  const data = await res.json();
+  if (data.warnings && data.warnings.length > 0) {
+    const proceed = confirm('Safety warnings detected:\n\n' + data.warnings.join('\n') + '\n\nDownload patched config.xml anyway?');
+    if (!proceed) return;
+  }
+  const blob = new Blob([data.xml], { type: 'application/xml' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = data.filename || 'config-gateview-patched.xml';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(a.href);
+}
+
 async function evalWhatIf() {
   const res = await fetch('/api/whatif', {
     method: 'POST',
@@ -1286,9 +1320,12 @@ async function evalWhatIf() {
 
 function renderWhatIfBanner() {
   const ban = document.getElementById('whatIfBanner');
+  const exportBtn = BUNDLE && BUNDLE.has_raw_xml
+    ? `<button class="btn btn-primary" onclick="exportPatchedXml()" title="Download validated patched config.xml for OPNsense/pfSense restore">Export Patched config.xml</button>`
+    : `<button class="btn" disabled title="Upload a config.xml backup to enable XML write-back export">Export XML (Upload config.xml first)</button>`;
   if (!WHATIF_DELTA) {
-    ban.innerHTML = `<div style="font-size:12.5px;"><strong style="color:var(--violet);">WHAT-IF SANDBOX ACTIVE</strong> — Toggle or reorder any rule below to preview Score, Audit, and Matrix impact without touching your live firewall.</div>
-      <button class="btn" onclick="resetWhatIf()">Reset Sandbox</button>`;
+    ban.innerHTML = `<div style="font-size:12.5px;"><strong style="color:var(--violet);">WHAT-IF SANDBOX ACTIVE</strong> — Toggle, reorder, or prune rules below to preview Score, Audit, and Matrix impact before exporting a patched config.xml.</div>
+      <div style="display:flex; gap:6px; align-items:center;">${exportBtn}<button class="btn" onclick="resetWhatIf()">Reset Sandbox</button></div>`;
     return;
   }
   const d = WHATIF_DELTA;
@@ -1304,7 +1341,7 @@ function renderWhatIfBanner() {
     <span style="color:var(--rose);">New findings: ${d.findings_added.length}</span>
     <span style="color:var(--cyan);">Matrix: ${escHtml(matTxt)}</span>
   </div>
-  <button class="btn" onclick="resetWhatIf()">Reset Sandbox</button>`;
+  <div style="display:flex; gap:6px; align-items:center;">${exportBtn}<button class="btn" onclick="resetWhatIf()">Reset Sandbox</button></div>`;
 }
 
 function togglePruneMode() {
@@ -1397,7 +1434,8 @@ function renderRules() {
     const whatIfCtrls = WHATIF_ACTIVE
       ? `<input type="checkbox" ${r.enabled ? 'checked' : ''} onchange="whatIfToggleRule('${escJs(r.id)}')" title="Toggle rule in What-If Sandbox" style="margin-right:4px;"/>
          <button class="btn" style="padding:0 4px; font-size:10px;" onclick="whatIfMoveRule('${escJs(r.id)}', -1)">↑</button>
-         <button class="btn" style="padding:0 4px; font-size:10px; margin-right:4px;" onclick="whatIfMoveRule('${escJs(r.id)}', 1)">↓</button>`
+         <button class="btn" style="padding:0 4px; font-size:10px;" onclick="whatIfMoveRule('${escJs(r.id)}', 1)">↓</button>
+         <button class="btn" style="padding:0 4px; font-size:10px; color:var(--rose); margin-right:4px;" onclick="whatIfDeleteRule('${escJs(r.id)}')" title="Prune rule from sandbox">×</button>`
       : '';
     return `<tr id="rule-row-${escHtml(r.id)}" style="${r.enabled ? '' : 'opacity:0.45'}">
       <td>${whatIfCtrls}${r.order}${r.floating ? ' <span class="chip">FLT</span>' : ''}${r.automatic ? ' <span class="chip">AUTO</span>' : ''}</td>

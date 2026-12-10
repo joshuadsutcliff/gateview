@@ -19,6 +19,7 @@ use pf_core::{
     matrix::{build_topology_graph, build_zone_matrix},
     model::*,
     parse_xml::parse_config_xml,
+    write_xml::{XmlPatchSummary, patch_config_xml},
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -41,6 +42,7 @@ struct AppState {
 #[derive(Serialize)]
 struct SnapshotBundle {
     snapshot_id: i64,
+    has_raw_xml: bool,
     snapshot: FirewallSnapshot,
     audit: AuditReport,
     matrix: ZoneMatrix,
@@ -112,6 +114,19 @@ struct WhatIfReq {
     rules: Vec<FilterRule>,
 }
 
+#[derive(Deserialize)]
+struct ExportXmlReq {
+    rules: Vec<FilterRule>,
+}
+
+#[derive(Serialize)]
+struct ExportXmlResp {
+    filename: String,
+    xml: String,
+    summary: XmlPatchSummary,
+    warnings: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct MatrixDelta {
     src_zone: String,
@@ -177,13 +192,19 @@ fn check_csrf(st: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Str
 }
 
 fn bundle_for(st: &AppState, id: i64, snap: FirewallSnapshot, profile: &ComplianceProfile) -> SnapshotBundle {
-    let acceptances = st.db.lock().unwrap().list_acceptances().unwrap_or_default();
+    let (acceptances, has_raw_xml) = {
+        let db = st.db.lock().unwrap();
+        let acc = db.list_acceptances().unwrap_or_default();
+        let has_xml = db.get_raw_xml(id).ok().flatten().is_some();
+        (acc, has_xml)
+    };
     let now_date = Utc::now().format("%Y-%m-%d").to_string();
     let audit = audit_snapshot_with_profile(&snap, profile, &acceptances, &now_date);
     let matrix = build_zone_matrix(&snap);
     let graph = build_topology_graph(&snap, &matrix);
     SnapshotBundle {
         snapshot_id: id,
+        has_raw_xml,
         snapshot: snap,
         audit,
         matrix,
@@ -406,7 +427,14 @@ async fn main() {
         .expect("sample fixture valid")
     };
 
-    let initial_id = db.insert(&initial_snap, "Homelab").unwrap_or(1);
+    let initial_raw_xml = if initial_snap.source.starts_with("fixture:") {
+        Some(SAMPLE_XML)
+    } else {
+        None
+    };
+    let initial_id = db
+        .insert_with_xml(&initial_snap, "Homelab", initial_raw_xml)
+        .unwrap_or(1);
     let state = Arc::new(AppState {
         db: Mutex::new(db),
         active_id: Mutex::new(initial_id),
@@ -451,6 +479,7 @@ async fn main() {
         .route("/api/connect-opnsense", post(connect_opnsense))
         .route("/api/simulate", post(run_simulation))
         .route("/api/whatif", post(run_whatif))
+        .route("/api/xml/export", post(export_patched_xml))
         .route("/api/live/traffic", get(get_live_traffic))
         .route("/api/geoip/blocklist", get(get_geoip_blocklist).put(put_geoip_blocklist))
         .route("/api/geoip/push-opnsense", post(push_geoip_opnsense))
@@ -595,7 +624,7 @@ async fn upload_xml(
         .db
         .lock()
         .unwrap()
-        .insert(&snap, &client_name)
+        .insert_with_xml(&snap, &client_name, Some(&xml))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     *st.active_id.lock().unwrap() = id;
     *st.active.lock().unwrap() = snap.clone();
@@ -1175,6 +1204,42 @@ async fn run_whatif(
     let profile = ComplianceProfile::from_str_opt(req.profile.as_deref());
     let now_date = Utc::now().format("%Y-%m-%d").to_string();
     Ok(Json(compute_whatif(&base, req.rules, &profile, &acceptances, &now_date)))
+}
+
+async fn export_patched_xml(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExportXmlReq>,
+) -> Result<Json<ExportXmlResp>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let active_id = *st.active_id.lock().unwrap();
+    let hostname = st.active.lock().unwrap().hostname.clone();
+    let raw_xml = st
+        .db
+        .lock()
+        .unwrap()
+        .get_raw_xml(active_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Active snapshot has no raw config.xml attached. Upload a config.xml backup to export a patched XML file."
+                    .to_string(),
+            )
+        })?;
+    let patched = patch_config_xml(&raw_xml, &req.rules)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let safe_host: String = hostname
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let filename = format!("{}-gateview-patched.xml", if safe_host.is_empty() { "config" } else { &safe_host });
+    Ok(Json(ExportXmlResp {
+        filename,
+        xml: patched.xml,
+        summary: patched.summary,
+        warnings: patched.warnings,
+    }))
 }
 
 async fn get_live_traffic(

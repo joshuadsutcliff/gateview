@@ -9,6 +9,7 @@ pub mod model;
 pub mod parse_api;
 pub mod parse_xml;
 pub mod resolve;
+pub mod write_xml;
 
 #[cfg(test)]
 mod tests {
