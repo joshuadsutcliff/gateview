@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Gateview | Firewall Policy &amp; Audit</title>
+<meta name="description" content="Gateview: OPNsense and pfSense firewall policy visualizer, packet simulator, and security audit workspace." />
 <script>
   (function(){
     try {
@@ -56,7 +57,7 @@
     --violet: #6d28d9;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; width: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: var(--sans); }
+  html, body { height: 100%; width: 100%; overflow-x: clip; overflow-y: hidden; background: var(--bg); color: var(--text); font-family: var(--sans); }
 
   /* App frame: Slim Header (52px) + Tab Bar (42px) + Full-Viewport Workspace */
   .app-frame { display: flex; flex-direction: column; height: 100vh; width: 100vw; overflow: hidden; }
@@ -91,7 +92,7 @@
     background: var(--surface-2); color: var(--text);
     border: 1px solid var(--border); border-radius: 7px;
     padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
-    transition: all 0.14s ease; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
   }
   .btn:hover { background: rgba(56,189,248,0.14); border-color: var(--border-hi); }
   .btn-primary { background: var(--cyan); color: var(--bg); border-color: var(--cyan); }
@@ -202,7 +203,7 @@
 
   table.data { width: 100%; border-collapse: collapse; font-size: 12px; }
   table.data thead th {
-    position: sticky; top: 0; background: var(--bg-bar); z-index: 2;
+    position: sticky; top: var(--data-th-top, 0); background: var(--bg-bar); z-index: 2;
     text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.7px;
     color: var(--muted); padding: 9px 8px; border-bottom: 1px solid var(--border);
     user-select: none;
@@ -329,6 +330,15 @@
     border-radius: 8px; padding: 12px; font-family: var(--mono); font-size: 11px;
     max-height: 290px; overflow: auto; margin-bottom: 12px; white-space: pre-wrap; word-break: break-word;
   }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
 </style>
 </head>
 <body>
@@ -418,7 +428,7 @@
       <div class="split">
         <div class="split-main">
           <div class="topo-wrap">
-            <svg id="topoSvg" viewBox="0 0 1160 680" style="cursor:grab;"></svg>
+            <svg id="topoSvg" role="img" aria-label="Firewall network topology graph" viewBox="0 0 1160 680" style="cursor:grab;"></svg>
           </div>
           <div class="topo-legend">
             <div style="display:flex; gap:14px; flex-wrap:wrap;">
@@ -663,7 +673,7 @@
               <button class="btn" onclick="zoomGeoView(1.25)" title="Zoom in">+</button>
               <button class="btn" onclick="resetGeoView()" title="Reset view">Reset</button>
             </div>
-            <svg id="geoSvg" viewBox="0 0 1000 500" style="width:100%; height:100%; display:block; cursor:grab;"></svg>
+            <svg id="geoSvg" role="img" aria-label="Geo-IP live traffic map" viewBox="0 0 1000 500" style="width:100%; height:100%; display:block; cursor:grab;"></svg>
             <canvas id="geoGlobeCanvas" class="hidden" style="width:100%; height:100%; cursor:grab;"></canvas>
             <div id="geoTooltip" class="hidden"></div>
           </div>
@@ -1292,7 +1302,7 @@ function renderSimResult(d, payload) {
     { lbl: 'Interface Rules', sub: hitIface ? `Matched #${matchedStep.order}` : (hitFloat ? 'Skipped (quick)' : 'No match'), active: hitIface, color: isPass ? '#34d399' : '#fb7185' },
     { lbl: d.decision.toUpperCase(), sub: d.implicit_default ? 'Default deny' : `Rule #${matchedStep?.order || '-'}`, active: true, color: isPass ? '#34d399' : '#fb7185' },
   ];
-  const pipeSvg = `<svg viewBox="0 0 920 96" style="width:100%; height:96px; display:block;">
+  const pipeSvg = `<svg role="img" aria-label="Packet evaluation pipeline" viewBox="0 0 920 96" style="width:100%; height:96px; display:block;">
     ${stages.map((st, i) => {
       const x = 14 + i * 182;
       const arrow = i < stages.length - 1 ? `<line x1="${x+154}" y1="48" x2="${x+182}" y2="48" stroke="${st.active ? st.color : '#334155'}" stroke-width="2" stroke-dasharray="4 3"/>` : '';
@@ -1747,7 +1757,7 @@ function openAliasNatDrawer() {
       </g>`;
     }).join('');
     return `<div style="background:#080c14; border:1px solid var(--border); border-radius:10px; padding:8px; margin-bottom:10px; overflow-x:auto;">
-      <svg viewBox="0 0 662 ${H}" style="width:100%; height:${H}px; display:block;">
+      <svg role="img" aria-label="NAT rewrite flow diagram" viewBox="0 0 662 ${H}" style="width:100%; height:${H}px; display:block;">
         <text x="49" y="18" text-anchor="middle" fill="#64748b" font-size="9" font-weight="700">INGRESS</text>
         <text x="175" y="18" text-anchor="middle" fill="#64748b" font-size="9" font-weight="700">WAN VIP</text>
         <text x="314" y="18" text-anchor="middle" fill="#64748b" font-size="9" font-weight="700">REWRITE</text>
