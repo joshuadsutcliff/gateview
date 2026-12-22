@@ -5,7 +5,28 @@ use pf_core::parse_api::parse_opnsense_api;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static STRICT_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+static INSECURE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+pub fn http_client(insecure_tls: bool) -> Result<&'static reqwest::Client, String> {
+    let slot = if insecure_tls {
+        &INSECURE_CLIENT
+    } else {
+        &STRICT_CLIENT
+    };
+    let res = slot.get_or_init(|| {
+        reqwest::Client::builder()
+            .danger_accept_invalid_certs(insecure_tls)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))
+    });
+    res.as_ref().map_err(Clone::clone)
+}
 
 /// Confines key_file reads strictly inside ~/.config/gateview/ to prevent arbitrary local file reads.
 pub fn load_key_file(path: &str) -> Result<(String, String), String> {
@@ -62,23 +83,19 @@ pub async fn fetch_opnsense_snapshot(
         base64::engine::general_purpose::STANDARD.encode(auth_raw)
     );
 
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(insecure_tls)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = http_client(insecure_tls)?;
 
-    let rules_json = fetch_paginated(&client, base, "/api/firewall/filter/searchRule", &auth_hdr, insecure_tls).await?;
-    let aliases_json = fetch_paginated(&client, base, "/api/firewall/alias/searchItem", &auth_hdr, insecure_tls)
+    let rules_json = fetch_paginated(client, base, "/api/firewall/filter/searchRule", &auth_hdr, insecure_tls).await?;
+    let aliases_json = fetch_paginated(client, base, "/api/firewall/alias/searchItem", &auth_hdr, insecure_tls)
         .await
         .unwrap_or_else(|_| serde_json::json!({"rows": []}));
-    let stats_json = get_json(&client, &format!("{base}/api/firewall/filter_util/ruleStats"), &auth_hdr, insecure_tls)
+    let stats_json = get_json(client, &format!("{base}/api/firewall/filter_util/ruleStats"), &auth_hdr, insecure_tls)
         .await
         .ok();
-    let ifaces_json = get_json(&client, &format!("{base}/api/interfaces/overview/export"), &auth_hdr, insecure_tls)
+    let ifaces_json = get_json(client, &format!("{base}/api/interfaces/overview/export"), &auth_hdr, insecure_tls)
         .await
         .ok();
-    let states_json = get_json(&client, &format!("{base}/api/diagnostics/firewall/pf_states"), &auth_hdr, insecure_tls)
+    let states_json = get_json(client, &format!("{base}/api/diagnostics/firewall/pf_states"), &auth_hdr, insecure_tls)
         .await
         .ok();
 
@@ -182,9 +199,21 @@ async fn get_json(
     auth_hdr: &str,
     insecure_tls: bool,
 ) -> Result<Value, String> {
-    let resp = client
-        .get(url)
-        .header("Authorization", auth_hdr)
+    get_json_with_timeout(client, url, auth_hdr, insecure_tls, None).await
+}
+
+async fn get_json_with_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    auth_hdr: &str,
+    insecure_tls: bool,
+    timeout: Option<Duration>,
+) -> Result<Value, String> {
+    let mut req = client.get(url).header("Authorization", auth_hdr);
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format_request_error(url, &e, insecure_tls))?;
@@ -207,13 +236,16 @@ pub async fn fetch_live_filter_logs(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("{api_key}:{api_secret}"))
     );
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(insecure_tls)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client(insecure_tls)?;
 
-    let val = get_json(&client, &format!("{base}/api/diagnostics/firewall/log?limit=120"), &auth_hdr, insecure_tls).await?;
+    let val = get_json_with_timeout(
+        client,
+        &format!("{base}/api/diagnostics/firewall/log?limit=120"),
+        &auth_hdr,
+        insecure_tls,
+        Some(Duration::from_secs(10)),
+    )
+    .await?;
     Ok(val.as_array().cloned().unwrap_or_default())
 }
 
@@ -229,11 +261,7 @@ pub async fn push_geoip_alias_to_opnsense(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("{api_key}:{api_secret}"))
     );
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(insecure_tls)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client(insecure_tls)?;
 
     let content = countries.join("\n");
     let alias_body = serde_json::json!({
@@ -247,7 +275,7 @@ pub async fn push_geoip_alias_to_opnsense(
     });
 
     // Check if alias already exists
-    let existing = get_json(&client, &format!("{base}/api/firewall/alias/getAliasUUID/Gateview_GeoIP_Block"), &auth_hdr, insecure_tls)
+    let existing = get_json(client, &format!("{base}/api/firewall/alias/getAliasUUID/Gateview_GeoIP_Block"), &auth_hdr, insecure_tls)
         .await
         .ok()
         .and_then(|v| v.get("uuid").and_then(|u| u.as_str()).map(|s| s.to_string()))
@@ -266,15 +294,27 @@ pub async fn push_geoip_alias_to_opnsense(
         .send()
         .await
         .map_err(|e| format_request_error(&url, &e, insecure_tls))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {status} from {url}: {body}"));
+    }
     let res_json: Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({"result": "ok"}));
 
     // Reconfigure aliases
-    let _ = client
-        .post(&format!("{base}/api/firewall/alias/reconfigure"))
+    let reconf_url = format!("{base}/api/firewall/alias/reconfigure");
+    let reconf_resp = client
+        .post(&reconf_url)
         .header("Authorization", &auth_hdr)
         .json(&serde_json::json!({}))
         .send()
-        .await;
+        .await
+        .map_err(|e| format_request_error(&reconf_url, &e, insecure_tls))?;
+    if !reconf_resp.status().is_success() {
+        let status = reconf_resp.status();
+        let body = reconf_resp.text().await.unwrap_or_default();
+        return Err(format!("Alias saved but reconfigure failed (HTTP {status} from {reconf_url}): {body}"));
+    }
 
     Ok(res_json)
 }
@@ -290,27 +330,26 @@ pub async fn fetch_geoip_alias_countries(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("{api_key}:{api_secret}"))
     );
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(insecure_tls)
-        .timeout(Duration::from_secs(8))
-        .build()
-        .ok()?;
-    let uuid = get_json(
-        &client,
+    let client = http_client(insecure_tls).ok()?;
+    let timeout = Some(Duration::from_secs(8));
+    let uuid = get_json_with_timeout(
+        client,
         &format!("{base}/api/firewall/alias/getAliasUUID/Gateview_GeoIP_Block"),
         &auth_hdr,
         insecure_tls,
+        timeout,
     )
     .await
     .ok()
     .and_then(|v| v.get("uuid").and_then(|u| u.as_str()).map(|s| s.to_string()))
     .filter(|s| !s.is_empty())?;
 
-    let item = get_json(
-        &client,
+    let item = get_json_with_timeout(
+        client,
         &format!("{base}/api/firewall/alias/getItem/{uuid}"),
         &auth_hdr,
         insecure_tls,
+        timeout,
     )
     .await
     .ok()?;
@@ -348,11 +387,7 @@ pub async fn push_geoip_wan_block_rule_to_opnsense(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("{api_key}:{api_secret}"))
     );
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(insecure_tls)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client(insecure_tls)?;
 
     let rule_desc = "Gateview: Block staged Geo-IP countries on WAN";
     let rule_body = serde_json::json!({
@@ -371,7 +406,7 @@ pub async fn push_geoip_wan_block_rule_to_opnsense(
 
     // Check if our managed WAN block rule already exists
     let existing_uuid = fetch_paginated(
-        &client,
+        client,
         base,
         "/api/firewall/filter/searchRule",
         &auth_hdr,
@@ -407,14 +442,26 @@ pub async fn push_geoip_wan_block_rule_to_opnsense(
         .send()
         .await
         .map_err(|e| format_request_error(&url, &e, insecure_tls))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {status} from {url}: {body}"));
+    }
     let res_json: Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({"result": "ok"}));
 
-    let _ = client
-        .post(&format!("{base}/api/firewall/filter/apply"))
+    let apply_url = format!("{base}/api/firewall/filter/apply");
+    let apply_resp = client
+        .post(&apply_url)
         .header("Authorization", &auth_hdr)
         .json(&serde_json::json!({}))
         .send()
-        .await;
+        .await
+        .map_err(|e| format_request_error(&apply_url, &e, insecure_tls))?;
+    if !apply_resp.status().is_success() {
+        let status = apply_resp.status();
+        let body = apply_resp.text().await.unwrap_or_default();
+        return Err(format!("Rule saved but filter apply failed (HTTP {status} from {apply_url}): {body}"));
+    }
 
     Ok(res_json)
 }

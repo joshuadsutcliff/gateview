@@ -2,2035 +2,745 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>Gateview | Firewall Policy &amp; Audit</title>
 <meta name="description" content="Gateview: OPNsense and pfSense firewall policy visualizer, packet simulator, and security audit workspace." />
-<script>
-  (function(){
-    try {
-      var t = localStorage.getItem('gateview-theme');
-      if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
-    } catch(e) {}
-  })();
-</script>
-<style>
-  :root {
-    --bg: #080c13;
-    --bg-bar: #0c121e;
-    --bg-sub: #0a0f19;
-    --bg-input: #070b12;
-    --bg-canvas: #06090f;
-    --surface: rgba(15, 21, 33, 0.92);
-    --surface-solid: #0f1521;
-    --surface-2: #141c2c;
-    --border: rgba(255, 255, 255, 0.09);
-    --border-hi: rgba(56, 189, 248, 0.45);
-    --text: #e6edf7;
-    --muted: #8b9bb4;
-    --cyan: #38bdf8;
-    --emerald: #34d399;
-    --amber: #fbbf24;
-    --orange: #fb923c;
-    --rose: #fb7185;
-    --violet: #a78bfa;
-    --mono: ui-monospace, "JetBrains Mono", "Fira Code", SFMono-Regular, monospace;
-    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  }
-  :root[data-theme="light"] {
-    --bg: #f4f7fb;
-    --bg-bar: #ffffff;
-    --bg-sub: #edf2f8;
-    --bg-input: #ffffff;
-    --bg-canvas: #eef3f9;
-    --surface: rgba(255, 255, 255, 0.94);
-    --surface-solid: #ffffff;
-    --surface-2: #e9eff7;
-    --border: rgba(15, 23, 42, 0.14);
-    --border-hi: rgba(14, 116, 144, 0.55);
-    --text: #0f172a;
-    --muted: #475569;
-    --cyan: #0e7490;
-    --emerald: #047857;
-    --amber: #b45309;
-    --orange: #c2410c;
-    --rose: #be123c;
-    --violet: #6d28d9;
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; width: 100%; overflow-x: clip; overflow-y: hidden; background: var(--bg); color: var(--text); font-family: var(--sans); }
-
-  /* App frame: Slim Header (52px) + Tab Bar (42px) + Full-Viewport Workspace */
-  .app-frame { display: flex; flex-direction: column; height: 100vh; width: 100vw; overflow: hidden; }
-
-  .topbar {
-    height: 52px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 0 16px; background: var(--bg-bar); border-bottom: 1px solid var(--border);
-  }
-  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .logo {
-    width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0;
-    background: var(--cyan);
-    display: grid; place-items: center; font-weight: 800; color: var(--bg); font-size: 14px;
-  }
-  .brand-title { font-size: 15px; font-weight: 700; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
-  .sample-tag { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; background: rgba(251,191,36,0.16); color: var(--amber); border: 1px solid rgba(251,191,36,0.4); text-transform: uppercase; }
-  .brand-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
-
-  /* Compact inline telemetry bar in header */
-  .telem-strip { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; overflow-x: auto; font-family: var(--mono); font-size: 11.5px; }
-  .tpill {
-    background: transparent; border: none; border-radius: 5px;
-    padding: 4px 6px; font-size: 11.5px; font-family: var(--mono); color: var(--text);
-    cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
-    transition: background 0.14s ease;
-  }
-  .tpill:hover { background: rgba(56,189,248,0.12); }
-  .tpill .tl { color: var(--muted); font-size: 10px; text-transform: uppercase; font-family: var(--sans); font-weight: 600; }
-
-  .actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
-  .btn {
-    background: var(--surface-2); color: var(--text);
-    border: 1px solid var(--border); border-radius: 7px;
-    padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
-    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
-  }
-  .btn:hover { background: rgba(56,189,248,0.14); border-color: var(--border-hi); }
-  .btn-primary { background: var(--cyan); color: var(--bg); border-color: var(--cyan); }
-  .btn-primary:hover { opacity: 0.9; background: var(--cyan); }
-
-  /* Tab bar (42px) */
-  .tabbar {
-    height: 42px; flex-shrink: 0; display: flex; align-items: center; gap: 4px;
-    padding: 0 16px; background: var(--bg-sub); border-bottom: 1px solid var(--border);
-  }
-  .tab {
-    height: 100%; padding: 0 16px; border: none; border-bottom: 2px solid transparent;
-    background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 600; cursor: pointer;
-    transition: color 0.14s ease;
-  }
-  .tab:hover { color: var(--text); }
-  .tab.active { color: var(--cyan); border-bottom-color: var(--cyan); background: rgba(56,189,248,0.05); }
-
-  /* Full-viewport workspace container */
-  .workspace { flex: 1; min-height: 0; width: 100%; position: relative; overflow: hidden; }
-  .tab-pane { height: 100%; width: 100%; display: flex; flex-direction: column; overflow: hidden; }
-  .hidden { display: none !important; }
-
-  /* Per-tab slim toolbar */
-  .subbar {
-    flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 8px 14px; background: var(--bg-bar); border-bottom: 1px solid var(--border); flex-wrap: wrap;
-  }
-  .pill-group { display: inline-flex; gap: 3px; background: var(--bg-input); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
-  .pill { background: transparent; color: var(--muted); border: none; border-radius: 6px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
-  .pill.active { background: rgba(56,189,248,0.18); color: var(--cyan); }
-
-  /* Resizable split panes */
-  .split { flex: 1; min-height: 0; display: flex; width: 100%; overflow: hidden; }
-  .split-main { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; position: relative; }
-  .splitter {
-    width: 5px; flex-shrink: 0; cursor: col-resize; background: var(--border);
-    transition: background 0.14s ease;
-  }
-  .splitter:hover, .splitter.dragging { background: rgba(56,189,248,0.5); }
-  .split-side {
-    width: 340px; min-width: 240px; max-width: 55vw; flex-shrink: 0; height: 100%;
-    background: var(--bg-bar); border-left: 1px solid var(--border);
-    padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
-  }
-  .split-side.collapsed { display: none; }
-
-  /* Topology canvas */
-  .topo-wrap {
-    flex: 1; min-height: 0; width: 100%; position: relative; overflow: hidden;
-    background-color: var(--bg-canvas);
-  }
-  svg#topoSvg { width: 100%; height: 100%; display: block; }
-  .topo-legend {
-    flex-shrink: 0; display: flex; gap: 16px; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    font-size: 11px; color: var(--muted); background: var(--bg-sub); padding: 6px 14px; border-top: 1px solid var(--border);
-  }
-  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; }
-
-  /* Inspector cards */
-  .insp-title { font-size: 14px; font-weight: 700; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .insp-sec { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin-bottom: 6px; }
-  .flow-row { padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.05); margin-bottom: 6px; font-size: 12px; }
-  .flow-row:hover { border-color: rgba(56,189,248,0.3); }
-
-  /* Matrix */
-  .matrix-scroll { flex: 1; min-height: 0; overflow: auto; padding: 14px; }
-  table.matrix { border-collapse: separate; border-spacing: 6px; width: 100%; }
-  table.matrix th {
-    font-size: 11px; font-family: var(--mono); color: var(--muted); padding: 8px 6px; text-align: center;
-    position: sticky; top: 0; background: var(--bg-sub); z-index: 3; border-radius: 6px;
-  }
-  table.matrix th.row-hdr { left: 0; z-index: 4; text-align: left; min-width: 140px; }
-  table.matrix td {
-    padding: 9px 8px; border-radius: 9px; border: 1px solid var(--border);
-    text-align: center; vertical-align: middle; font-size: 11.5px; min-width: 118px;
-    cursor: pointer; transition: transform 0.1s ease, border-color 0.14s ease;
-  }
-  table.matrix.compact td { padding: 5px 6px; min-width: 92px; }
-  table.matrix td:hover { border-color: var(--cyan) !important; transform: translateY(-1px); }
-  table.matrix td.selected-cell { box-shadow: 0 0 0 2px var(--cyan); }
-  .cell-allowall { background: rgba(52, 211, 153, 0.13); border-color: rgba(52, 211, 153, 0.34) !important; color: var(--emerald); }
-  .cell-allowpartial { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.32) !important; color: var(--amber); }
-  .cell-blocked { background: rgba(251, 113, 133, 0.14); border-color: rgba(251, 113, 133, 0.36) !important; color: var(--rose); }
-  .cell-implicitdeny { background: var(--surface-2); color: var(--muted); }
-  .cell-diag { background: transparent; color: var(--muted); opacity: 0.7; border-style: dashed !important; cursor: default !important; }
-
-  /* Inputs, Badges, Tables */
-  input, select, textarea {
-    background: var(--bg-input); color: var(--text); border: 1px solid var(--border); border-radius: 7px;
-    padding: 6px 10px; font-size: 12.5px; font-family: var(--mono);
-  }
-  input:focus, select:focus { outline: none; border-color: var(--cyan); }
-  .chip { display: inline-block; padding: 2px 6px; border-radius: 5px; font-family: var(--mono); font-size: 10.5px; background: var(--bg-sub); border: 1px solid var(--border); margin: 1px; color: var(--text); }
-  .alias-pill {
-    display: inline-block; padding: 2px 7px; border-radius: 6px; font-family: var(--mono); font-size: 11px;
-    background: rgba(167, 139, 250, 0.15); border: 1px solid rgba(167, 139, 250, 0.4); color: var(--violet);
-    cursor: pointer;
-  }
-  .alias-pill:hover { background: rgba(167, 139, 250, 0.28); }
-  .badge { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 700; text-transform: uppercase; font-family: var(--mono); }
-  .b-pass { background: rgba(52,211,153,0.18); color: var(--emerald); }
-  .b-block { background: rgba(251,113,133,0.18); color: var(--rose); }
-  .b-reject { background: transparent; border: 1px solid var(--orange); color: var(--orange); }
-  .b-critical, .b-high { background: rgba(251,113,133,0.22); color: var(--rose); }
-  .b-medium { background: rgba(251,191,36,0.2); color: var(--amber); }
-  .b-low, .b-info { background: rgba(56,189,248,0.16); color: var(--cyan); }
-
-  table.data { width: 100%; border-collapse: collapse; font-size: 12px; }
-  table.data thead th {
-    position: sticky; top: var(--data-th-top, 0); background: var(--bg-bar); z-index: 2;
-    text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.7px;
-    color: var(--muted); padding: 9px 8px; border-bottom: 1px solid var(--border);
-    user-select: none;
-  }
-  table.data thead th.sortable { cursor: pointer; transition: color 0.14s ease; }
-  table.data thead th.sortable:hover { color: var(--text); }
-  table.data thead th.sort-active { color: var(--cyan); }
-  .sort-ind { margin-left: 4px; font-size: 9px; opacity: 0.85; }
-  table.data td { padding: 8px; border-bottom: 1px solid var(--border); font-family: var(--mono); }
-  table.data tr:hover { background: rgba(56,189,248,0.06); }
-  tr.hl-rule { background: rgba(56,189,248,0.18) !important; outline: 1px solid var(--cyan); }
-  tr.hl-shadow { background: rgba(251,191,36,0.14) !important; outline: 1px solid var(--amber); }
-
-  .bar-bg { width: 70px; height: 6px; background: var(--border); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
-  .bar-fill { height: 100%; background: var(--cyan); }
-
-  /* Packet Tester */
-  .sim-left { width: 340px; flex-shrink: 0; background: var(--bg-bar); border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; }
-  .sim-right { flex: 1; min-width: 0; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
-  .form-row { margin-bottom: 10px; }
-  .form-row label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-  .form-row input, .form-row select { width: 100%; }
-  .verdict { padding: 14px 16px; border-radius: 10px; border: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
-  .verdict.pass { background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.42); }
-  .verdict.block { background: rgba(251,113,133,0.12); border-color: rgba(251,113,133,0.42); }
-  .pipe-box { background: var(--bg-sub); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
-
-  /* Rules breakdown strip */
-  .rules-top { flex-shrink: 0; padding: 12px 16px; background: var(--bg-sub); border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; max-height: 32vh; overflow-y: auto; }
-  .dist-bar { height: 8px; border-radius: 6px; overflow: hidden; display: flex; background: rgba(255,255,255,0.06); }
-  .rules-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 16px 16px; }
-
-  /* Popover & Slide-over Drawer & Modals */
-  #globalPopover {
-    position: fixed; z-index: 80; width: 320px; max-width: 90vw;
-    background: #101827; border: 1px solid var(--border-hi); border-radius: 12px;
-    padding: 12px; box-shadow: 0 16px 40px rgba(0,0,0,0.65);
-  }
-  .pop-row { padding: 6px 8px; border-radius: 7px; background: rgba(255,255,255,0.03); margin-bottom: 5px; }
-  .pop-row:hover { background: rgba(56,189,248,0.1); }
-
-  .drawer-bg { position: fixed; inset: 0; background: rgba(4,7,12,0.65); z-index: 70; display: flex; justify-content: flex-end; }
-  .drawer { width: min(720px, 94vw); height: 100%; background: #0e1524; border-left: 1px solid var(--border-hi); padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
-
-  .modal-bg { position: fixed; inset: 0; background: rgba(4, 7, 12, 0.72); backdrop-filter: blur(6px); display: grid; place-items: center; z-index: 90; }
-  .modal { width: min(520px, 92vw); background: var(--surface-solid); color: var(--text); border: 1px solid var(--border-hi); border-radius: 14px; padding: 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.35); }
-  .modal h3 { margin-bottom: 12px; font-size: 16px; }
-  .dropzone { border: 2px dashed rgba(56,189,248,0.4); border-radius: 12px; padding: 28px; text-align: center; color: var(--muted); cursor: pointer; margin-bottom: 12px; }
-  .dropzone:hover { background: rgba(56,189,248,0.06); color: var(--text); }
-
-  /* Geo-IP & Live Traffic Workspace */
-  .geo-status-pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
-    font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.3px; text-transform: uppercase;
-    border: 1px solid var(--border);
-  }
-  .geo-status-live { background: rgba(52, 211, 153, 0.14); color: var(--emerald); border-color: rgba(52, 211, 153, 0.42); }
-  .geo-status-demo { background: rgba(251, 191, 36, 0.15); color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
-  .geo-status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-
-  .geo-notice {
-    flex-shrink: 0; padding: 6px 14px; font-size: 11.5px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    background: var(--bg-sub); border-bottom: 1px solid var(--border); color: var(--muted);
-  }
-  .geo-notice code { font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
-
-  .geo-staging-wrap {
-    flex-shrink: 0; background: var(--bg-sub); border-bottom: 1px solid var(--border);
-    padding: 8px 14px; display: flex; flex-direction: column; gap: 8px;
-  }
-  .geo-impact-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px;
-  }
-  .geo-country-strip {
-    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin;
-  }
-  .geo-cc-card {
-    flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7px;
-    background: var(--surface-solid); border: 1px solid var(--border); border-radius: 8px;
-    padding: 4px 8px; font-size: 11.5px; cursor: pointer; transition: border-color 0.14s ease, background 0.14s ease;
-  }
-  .geo-cc-card:hover { border-color: var(--border-hi); }
-  .geo-cc-card.filter-active { border-color: var(--cyan); box-shadow: 0 0 0 1px var(--cyan); }
-  .geo-cc-card.is-staged { border-color: var(--amber); background: rgba(251, 191, 36, 0.08); }
-  .geo-cc-meta { display: flex; flex-direction: column; line-height: 1.25; }
-  .geo-cc-title { font-weight: 700; font-family: var(--mono); font-size: 11px; display: flex; align-items: center; gap: 4px; }
-  .geo-cc-counts { font-family: var(--mono); font-size: 10px; color: var(--muted); }
-  .geo-stage-btn {
-    border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
-    border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700; cursor: pointer; font-family: var(--mono);
-  }
-  .geo-stage-btn:hover { border-color: var(--amber); color: var(--amber); }
-  .geo-stage-btn.staged { background: rgba(251, 191, 36, 0.2); border-color: var(--amber); color: var(--amber); }
-
-  .geo-map-controls {
-    position: absolute; top: 10px; right: 12px; z-index: 10;
-    display: flex; align-items: center; gap: 4px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px;
-    backdrop-filter: blur(6px);
-  }
-  .geo-map-controls .btn { padding: 3px 8px; font-size: 11px; }
-  .geo-zoom-readout { font-family: var(--mono); font-size: 10.5px; color: var(--muted); min-width: 38px; text-align: center; }
-
-  #geoTooltip {
-    position: absolute; z-index: 25; pointer-events: none; width: 250px;
-    background: var(--surface-solid); color: var(--text); border: 1px solid var(--border-hi);
-    border-radius: 10px; padding: 10px 12px; font-size: 11.5px;
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32);
-  }
-  .geo-tt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
-  .geo-tt-name { font-weight: 700; font-size: 12.5px; }
-  .geo-tt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 7px; }
-  .geo-tt-stat { background: var(--bg-sub); border: 1px solid var(--border); border-radius: 6px; padding: 4px 7px; font-family: var(--mono); }
-  .geo-tt-row { font-size: 10.5px; color: var(--muted); margin-top: 3px; font-family: var(--mono); word-break: break-word; }
-  .geo-tt-row strong { color: var(--text); font-family: var(--sans); }
-  .geo-tt-hint { margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--border); font-size: 10px; color: var(--muted); }
-
-  .geo-push-diff {
-    display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px; border-radius: 8px;
-    background: var(--bg-sub); border: 1px solid var(--border); margin-bottom: 10px; font-size: 11.5px;
-  }
-  .geo-push-pre {
-    background: var(--bg-input); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 12px; font-family: var(--mono); font-size: 11px;
-    max-height: 290px; overflow: auto; margin-bottom: 12px; white-space: pre-wrap; word-break: break-word;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after {
-      animation-duration: 0.01ms !important;
-      animation-iteration-count: 1 !important;
-      transition-duration: 0.01ms !important;
-      scroll-behavior: auto !important;
-    }
-  }
-</style>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f151b'/%3E%3Cpath d='M16 5l9 4v7c0 5.4-3.8 10.1-9 11-5.2-.9-9-5.6-9-11V9l9-4z' fill='none' stroke='%232dd4bf' stroke-width='2.2'/%3E%3Cpath d='M12 16h8M16 12v8' stroke='%232dd4bf' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+<script src="/theme.js"></script>
+<link rel="stylesheet" href="/app.css" />
 </head>
 <body>
-<div class="app-frame">
-  <!-- Slim 52px Top Bar -->
-  <header class="topbar">
-    <div class="brand">
-      <div class="logo">G</div>
-      <div>
-        <div class="brand-title"><span>Gateview</span><span id="sampleDataTag" class="sample-tag hidden">Sample XML</span></div>
-        <div class="brand-sub" id="hdrMeta">Loading...</div>
+<a href="#mainWorkspace" class="skip-link">Skip to main content</a>
+
+<div class="app-shell" id="appShell">
+  <div class="rail-backdrop hidden" id="railBackdrop"></div>
+
+  <!-- Left Tactical Icon Rail (60px collapsed / 216px expanded; overlay drawer <= 900px) -->
+  <aside class="nav-rail" id="navRail" aria-label="Primary navigation">
+    <div class="rail-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l8 3.5v5.5c0 4.8-3.4 8.7-8 9.8-4.6-1.1-8-5-8-9.8V6.5L12 3z"/>
+          <path d="M9 12h6M12 9v6"/>
+        </svg>
       </div>
+      <span class="brand-wordmark">Gateview</span>
     </div>
 
-    <div class="telem-strip">
-      <select id="hdrSnapSelect" title="Switch active snapshot" onchange="if(this.value) selectSnap(Number(this.value))" style="max-width:170px; padding:3px 7px; font-size:11px;"></select>
-      <button class="tpill" onclick="jumpToAudit()" title="Open Audit Findings"><span class="tl">Score</span> <strong id="kScore">--</strong></button>
-      <button class="tpill" onclick="switchTabByName('rules')" title="View Firewall Rules"><span class="tl">Rules</span> <strong id="kRules">--</strong></button>
-      <button class="tpill" onclick="switchTabByName('matrix')" title="Open Zone Matrix"><span class="tl">Zones</span> <strong id="kIfaces">--</strong></button>
-      <button class="tpill" onclick="openAliasNatDrawer()" title="Inspect Aliases & NAT"><span class="tl">Aliases/NAT</span> <strong id="kAliases">--</strong></button>
-      <button class="tpill hidden" id="kStatesPill" onclick="switchTabByName('msp')"><span class="tl">States</span> <strong id="kStates">--</strong></button>
+    <div class="rail-nav" id="primaryTablist" role="tablist" aria-label="Workspace views" aria-orientation="vertical">
+      <div class="rail-indicator" id="railIndicator" aria-hidden="true"></div>
+
+      <button type="button" class="rail-tab active" role="tab" id="tab-btn-topo" data-tab="topo" aria-controls="tab-topo" aria-selected="true" tabindex="0" title="Topology Graph (1)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/>
+          <path d="M8.3 10.9L15.7 7.1M8.3 13.1l7.4 3.8"/>
+        </svg>
+        <span class="rail-label">Topology</span>
+        <kbd class="kbd-cap">1</kbd>
+      </button>
+
+      <button type="button" class="rail-tab" role="tab" id="tab-btn-matrix" data-tab="matrix" aria-controls="tab-matrix" aria-selected="false" tabindex="-1" title="Zone Matrix (2)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/>
+          <rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/>
+        </svg>
+        <span class="rail-label">Zone Matrix</span>
+        <kbd class="kbd-cap">2</kbd>
+      </button>
+
+      <button type="button" class="rail-tab" role="tab" id="tab-btn-sim" data-tab="sim" aria-controls="tab-sim" aria-selected="false" tabindex="-1" title="Packet Tester (3)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 12h11"/><path d="M11 7l5 5-5 5"/><path d="M19 6v12"/>
+        </svg>
+        <span class="rail-label">Packet Tester</span>
+        <kbd class="kbd-cap">3</kbd>
+      </button>
+
+      <button type="button" class="rail-tab" role="tab" id="tab-btn-rules" data-tab="rules" aria-controls="tab-rules" aria-selected="false" tabindex="-1" title="Rules &amp; Audit (4)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 6h11M9 12h11M9 18h11"/><circle cx="5" cy="6" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="5" cy="18" r="1"/>
+        </svg>
+        <span class="rail-label">Rules &amp; Audit</span>
+        <kbd class="kbd-cap">4</kbd>
+      </button>
+
+      <button type="button" class="rail-tab" role="tab" id="tab-btn-msp" data-tab="msp" aria-controls="tab-msp" aria-selected="false" tabindex="-1" title="Fleet &amp; Snapshots (5)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/>
+          <path d="M7 7h.01M7 17h.01"/>
+        </svg>
+        <span class="rail-label">Fleet &amp; Snaps</span>
+        <kbd class="kbd-cap">5</kbd>
+      </button>
+
+      <button type="button" class="rail-tab" role="tab" id="tab-btn-geo" data-tab="geo" aria-controls="tab-geo" aria-selected="false" tabindex="-1" title="Geo-IP &amp; Live Traffic (6)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>
+        </svg>
+        <span class="rail-label">Geo-IP Live</span>
+        <kbd class="kbd-cap">6</kbd>
+      </button>
     </div>
 
-    <div class="actions">
-      <button class="btn" id="btnThemeToggle" onclick="toggleTheme()" title="Toggle Light / Dark theme">Light</button>
-      <button class="btn btn-primary" onclick="openModal('opnsenseModal')">Connect API</button>
-      <button class="btn" onclick="openModal('uploadModal')">Upload XML</button>
-      <a class="btn" id="btnExportPdf" href="/api/export/report" target="_blank" style="text-decoration:none;">Print / PDF</a>
-      <a class="btn" id="btnExportMd" href="/api/export/markdown" download="gateview-audit.md" style="text-decoration:none;">Export .md</a>
-    </div>
-  </header>
-
-  <!-- 42px Tab Bar -->
-  <nav class="tabbar">
-    <button class="tab active" data-tab="topo" onclick="switchTabByName('topo')">Topology Graph</button>
-    <button class="tab" data-tab="matrix" onclick="switchTabByName('matrix')">Zone Matrix</button>
-    <button class="tab" data-tab="sim" onclick="switchTabByName('sim')">Packet Tester</button>
-    <button class="tab" data-tab="rules" onclick="switchTabByName('rules')">Rules &amp; Audit</button>
-    <button class="tab" data-tab="msp" onclick="switchTabByName('msp')">Fleet &amp; Snapshots</button>
-    <button class="tab" data-tab="geo" onclick="switchTabByName('geo'); loadGeoTraffic()">Geo-IP &amp; Live Traffic</button>
-  </nav>
-
-  <!-- Full-Viewport Workspace -->
-  <main class="workspace">
-    <!-- 1. TOPOLOGY GRAPH WORKSPACE -->
-    <section id="tab-topo" class="tab-pane">
-      <div class="subbar">
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-          <select id="topoLayoutSelect" onchange="setTopoLayout(this.value)" style="font-weight:600; border-color:var(--border-hi);">
-            <optgroup label="Firewall &amp; Policy Layouts">
-              <option value="layered">Layered Spine (Default)</option>
-              <option value="trust">Concentric Trust Rings</option>
-              <option value="sankey">Sankey Flow</option>
-              <option value="chord">Chord Diagram</option>
-              <option value="force">Force-Directed Cluster</option>
-            </optgroup>
-            <optgroup label="Classic Network Topologies">
-              <option value="bus">Bus</option>
-              <option value="ring">Ring</option>
-              <option value="star">Star</option>
-              <option value="mesh">Mesh</option>
-              <option value="tree">Tree</option>
-              <option value="hybrid">Hybrid</option>
-            </optgroup>
-          </select>
-          <div class="pill-group" id="actionFilterGroup">
-            <button class="pill active" onclick="setTopoFilter('all', this)">All Flows</button>
-            <button class="pill" onclick="setTopoFilter('pass', this)">Pass</button>
-            <button class="pill" onclick="setTopoFilter('block', this)">Block</button>
-          </div>
-          <div class="pill-group" id="dirFilterGroup">
-            <button class="pill active" onclick="setTopoDir('both', this)">Both</button>
-            <button class="pill" onclick="setTopoDir('out', this)">Outbound</button>
-            <button class="pill" onclick="setTopoDir('in', this)">Inbound</button>
-          </div>
-        </div>
-        <div style="display:flex; gap:6px; align-items:center;">
-          <button class="btn" onclick="zoomTopo(0.84)" title="Zoom out">−</button>
-          <span id="zoomPct" style="font-size:11.5px; font-family:var(--mono); color:var(--muted); min-width:38px; text-align:center;">100%</span>
-          <button class="btn" onclick="zoomTopo(1.18)" title="Zoom in">+</button>
-          <button class="btn" onclick="fitTopoView()">Fit</button>
-          <button class="btn" onclick="clearTopoFocus()">Reset</button>
-          <button class="btn btn-primary" onclick="exportTopoSvg()">Export SVG</button>
-          <button class="btn" onclick="toggleSide('topoInspector')" title="Toggle Inspector Sidebar">◧</button>
-        </div>
+    <div class="rail-footer">
+      <div class="rail-hints">
+        <span><kbd class="kbd-cap">/</kbd> Filter</span>
+        <span><kbd class="kbd-cap">Esc</kbd> Close</span>
+        <span><kbd class="kbd-cap">Alt+\</kbd> Rail</span>
       </div>
-      <div class="split">
-        <div class="split-main">
-          <div class="topo-wrap">
-            <svg id="topoSvg" role="img" aria-label="Firewall network topology graph" viewBox="0 0 1160 680" style="cursor:grab;"></svg>
-          </div>
-          <div class="topo-legend">
-            <div style="display:flex; gap:14px; flex-wrap:wrap;">
-              <span><i class="dot" style="background:var(--emerald)"></i>Allow flow</span>
-              <span><i class="dot" style="background:var(--rose)"></i>Explicit block</span>
-              <span><i class="dot" style="background:var(--amber)"></i>WAN / Inward pierce</span>
-              <span><i class="dot" style="background:var(--cyan)"></i>Trusted / Core</span>
-              <span><i class="dot" style="background:var(--violet)"></i>VPN / Untrusted</span>
+      <button type="button" class="rail-toggle-btn" id="btnToggleRail" aria-expanded="false" aria-label="Expand navigation rail" title="Toggle navigation rail (Alt+\)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 6l6 6-6 6"/>
+        </svg>
+        <span class="rail-label">Collapse</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main Workspace Column -->
+  <div class="main-col">
+    <!-- Slim 48px Header -->
+    <header class="topbar">
+      <div class="hdr-left">
+        <button type="button" class="btn btn-icon mobile-menu-btn" id="btnMobileMenu" aria-label="Open navigation menu" aria-expanded="false" aria-controls="navRail">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+        <h1 class="hdr-title">Gateview</h1>
+        <span id="sampleDataTag" class="sample-tag hidden">Sample XML</span>
+        <label for="hdrSnapSelect" class="sr-only">Active firewall snapshot</label>
+        <select id="hdrSnapSelect" class="hdr-snap-select" title="Switch active snapshot"></select>
+        <span class="hdr-meta" id="hdrMeta">Loading snapshot...</span>
+      </div>
+
+      <div class="telem-strip" aria-label="Live telemetry summary">
+        <button type="button" class="tpill" data-action="jump-audit" title="Open Audit Findings">
+          <span class="tl">Score</span>
+          <strong id="kScore" class="num">--</strong>
+          <span id="kFindingsCount" class="text-muted num" style="font-size:10.5px;"></span>
+        </button>
+        <button type="button" class="tpill" data-switch-tab="rules" title="View Firewall Rules">
+          <span class="tl">Rules</span>
+          <strong id="kRules" class="num">--</strong>
+        </button>
+        <button type="button" class="tpill" data-switch-tab="matrix" title="Open Zone Matrix">
+          <span class="tl">Zones</span>
+          <strong id="kIfaces" class="num">--</strong>
+        </button>
+        <button type="button" class="tpill" data-action="open-alias-drawer" title="Inspect Aliases and NAT">
+          <span class="tl">Alias/NAT</span>
+          <strong id="kAliases" class="num">--</strong>
+        </button>
+        <button type="button" class="tpill hidden" id="kStatesPill" data-switch-tab="msp" title="Active pf states">
+          <span class="tl">States</span>
+          <strong id="kStates" class="num">--</strong>
+        </button>
+      </div>
+
+      <div class="hdr-actions">
+        <button type="button" class="btn btn-primary" id="btnOpenConnect" data-open-connect="api">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 16V4M8 8l4-4 4 4"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>
+          </svg>
+          <span>Connect / Upload</span>
+        </button>
+        <button type="button" class="btn" id="btnThemeToggle" aria-label="Switch to light theme" title="Toggle theme">
+          <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+          <span class="btn-label-hide-sm" id="themeBtnLabel">Light</span>
+        </button>
+        <button type="button" class="btn" id="btnExportMenu" aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+          </svg>
+          <span class="btn-label-hide-sm">Export</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="appErrorBanner" class="app-error-banner hidden" role="alert">
+      <span id="appErrorText"></span>
+      <button type="button" class="btn btn-sm" data-action="retry-load">Retry</button>
+    </div>
+
+    <main id="mainWorkspace" class="workspace" tabindex="-1">
+      <!-- 1. TOPOLOGY GRAPH WORKSPACE -->
+      <section id="tab-topo" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-topo" tabindex="0">
+        <div class="split">
+          <div class="split-main">
+            <div class="topo-wrap">
+              <div class="canvas-float-bar">
+                <div class="float-cluster">
+                  <label for="topoLayoutSelect" class="sr-only">Topology layout</label>
+                  <select id="topoLayoutSelect" aria-label="Topology layout">
+                    <optgroup label="Firewall &amp; Policy Layouts">
+                      <option value="layered">Layered Spine</option>
+                      <option value="trust">Concentric Trust Rings</option>
+                      <option value="sankey">Sankey Flow</option>
+                      <option value="chord">Chord Diagram</option>
+                      <option value="force">Force-Directed</option>
+                    </optgroup>
+                    <optgroup label="Classic Network Topologies">
+                      <option value="bus">Bus</option>
+                      <option value="ring">Ring</option>
+                      <option value="star">Star</option>
+                      <option value="mesh">Mesh</option>
+                      <option value="tree">Tree</option>
+                      <option value="hybrid">Hybrid</option>
+                    </optgroup>
+                  </select>
+                  <div class="pill-group" id="actionFilterGroup" role="group" aria-label="Flow action filter">
+                    <button type="button" class="pill active" data-topo-action="all" aria-pressed="true">All</button>
+                    <button type="button" class="pill" data-topo-action="pass" aria-pressed="false">Pass</button>
+                    <button type="button" class="pill" data-topo-action="block" aria-pressed="false">Block</button>
+                  </div>
+                  <div class="pill-group" id="dirFilterGroup" role="group" aria-label="Flow direction filter">
+                    <button type="button" class="pill active" data-topo-dir="both" aria-pressed="true">Both</button>
+                    <button type="button" class="pill" data-topo-dir="out" aria-pressed="false">Out</button>
+                    <button type="button" class="pill" data-topo-dir="in" aria-pressed="false">In</button>
+                  </div>
+                </div>
+
+                <div class="float-cluster">
+                  <button type="button" class="btn btn-icon-sm" data-topo-zoom="0.84" aria-label="Zoom out topology" title="Zoom out">−</button>
+                  <span id="zoomPct" class="zoom-readout">100%</span>
+                  <button type="button" class="btn btn-icon-sm" data-topo-zoom="1.18" aria-label="Zoom in topology" title="Zoom in">+</button>
+                  <button type="button" class="btn btn-sm" data-action="topo-fit">Fit</button>
+                  <button type="button" class="btn btn-sm" data-action="topo-reset">Reset</button>
+                  <button type="button" class="btn btn-icon-sm" data-toggle-side="topoInspector" aria-label="Toggle topology inspector" title="Toggle inspector">◧</button>
+                </div>
+              </div>
+              <svg id="topoSvg" role="img" aria-label="Firewall network topology graph" viewBox="0 0 1160 680"></svg>
             </div>
-            <span>Wheel: cursor zoom &nbsp;•&nbsp; Drag: pan &nbsp;•&nbsp; Double-click: fit &nbsp;•&nbsp; Click edge or "rules ↗" to inspect</span>
-          </div>
-        </div>
-        <div class="splitter" onmousedown="startSplitDrag(event, 'topoInspector')"></div>
-        <aside class="split-side" id="topoInspector"></aside>
-      </div>
-    </section>
-
-    <!-- 2. ZONE MATRIX WORKSPACE -->
-    <section id="tab-matrix" class="tab-pane hidden">
-      <div class="subbar">
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-          <div class="pill-group" id="matrixFilterGroup">
-            <button class="pill active" onclick="setMatrixFilter('all', this)">All Cells</button>
-            <button class="pill" onclick="setMatrixFilter('allow', this)">Allowed</button>
-            <button class="pill" onclick="setMatrixFilter('block', this)">Blocked / Deny</button>
-          </div>
-          <label style="font-size:12px; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
-            <input type="checkbox" id="matrixCompact" onchange="renderMatrix(BUNDLE.matrix)" /> Compact density
-          </label>
-        </div>
-        <div style="display:flex; gap:8px; align-items:center;">
-          <span style="font-size:11.5px; color:var(--muted);">Click any matrix cell to inspect rules or simulate traffic</span>
-          <button class="btn" onclick="toggleSide('matrixInspector')">◧</button>
-        </div>
-      </div>
-      <div class="split">
-        <div class="split-main">
-          <div class="matrix-scroll"><table class="matrix" id="matrixTable"></table></div>
-        </div>
-        <div class="splitter" onmousedown="startSplitDrag(event, 'matrixInspector')"></div>
-        <aside class="split-side" id="matrixInspector">
-          <div class="insp-title"><span>Zone Matrix Inspector</span></div>
-          <div style="font-size:12.5px; color:var(--muted);">Click any cell in the matrix to inspect its exact pass/block rules, port summaries, and launch a pre-filled packet simulation.</div>
-        </aside>
-      </div>
-    </section>
-
-    <!-- 3. PACKET TESTER WORKSPACE -->
-    <section id="tab-sim" class="tab-pane hidden">
-      <div class="split">
-        <div class="sim-left">
-          <form onsubmit="event.preventDefault(); runSim();">
-            <div class="insp-sec">Packet Query</div>
-            <div class="form-row"><label>Ingress Interface</label><select id="simIface"></select></div>
-            <div class="form-row"><label>Source IP</label><input id="simSrc" value="192.168.30.50" /></div>
-            <div class="form-row"><label>Destination IP</label><input id="simDst" value="192.168.20.10" /></div>
-            <div class="form-row"><label>Protocol</label>
-              <select id="simProto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select>
+            <div class="topo-legend">
+              <div class="legend-items">
+                <span><i class="dot" style="background:var(--allow)"></i>Allow</span>
+                <span><i class="dot" style="background:var(--block)"></i>Block</span>
+                <span><i class="dot" style="background:var(--warn)"></i>WAN / Inward</span>
+                <span><i class="dot" style="background:var(--cobalt)"></i>Trusted / Core</span>
+                <span><i class="dot" style="background:var(--vpn)"></i>VPN / Untrusted</span>
+              </div>
+              <span class="legend-hint">Wheel: zoom · Drag: pan · Double-click: fit · Click edge or rules ↗</span>
             </div>
-            <div class="form-row"><label>Destination Port (optional)</label><input id="simPort" value="443" /></div>
-            <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center; padding:8px;">Trace Packet Path (Enter)</button>
-          </form>
-
-          <div class="insp-sec" style="margin-top:18px;">Quick Presets</div>
-          <div id="simPresets" style="display:flex; flex-direction:column; gap:6px;"></div>
-        </div>
-        <div class="sim-right" id="simOutput">
-          <div style="color:var(--muted); font-size:13px;">Enter a 5-tuple and ingress interface, or pick a preset, then press Enter to trace NAT, floating rules, and interface rules.</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 4. RULES & AUDIT WORKSPACE -->
-    <section id="tab-rules" class="tab-pane hidden">
-      <div class="subbar">
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-          <select id="complianceProfileSelect" onchange="setComplianceProfile(this.value)" style="font-weight:600; border-color:var(--border-hi);">
-            <option value="standard">Profile: Standard Hygiene</option>
-            <option value="cyber_insurance">Profile: Cyber-Insurance</option>
-            <option value="cis">Profile: CIS Benchmark</option>
-            <option value="pci_dss">Profile: PCI-DSS</option>
-          </select>
-          <input id="ruleSearch" placeholder="Filter src, dst, port, description..." style="min-width:240px;" oninput="renderRules()" />
-          <select id="ruleIfaceFilter" onchange="renderRules()"><option value="">All interfaces</option></select>
-          <label style="font-size:12px; color:var(--muted); display:flex; align-items:center; gap:5px; cursor:pointer;">
-            <input type="checkbox" id="showAuto" onchange="renderRules()" /> Show OPNsense auto rules
-          </label>
-        </div>
-        <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button class="btn" id="btnWhatIf" onclick="toggleWhatIfMode()">What-If Sandbox</button>
-          <button class="btn" id="btnPrune" onclick="togglePruneMode()">Safe-to-Prune</button>
-          <button class="btn" onclick="toggleRulesTop()">Toggle Audit &amp; Stats</button>
-          <button class="btn" onclick="openAliasNatDrawer()">Aliases &amp; NAT</button>
-        </div>
-      </div>
-      <div id="whatIfBanner" class="hidden" style="flex-shrink:0; padding:10px 16px; background:rgba(167,139,250,0.12); border-bottom:1px solid rgba(167,139,250,0.4); display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;"></div>
-      <div id="pruneBanner" class="hidden" style="flex-shrink:0; padding:8px 16px; background:rgba(251,191,36,0.1); border-bottom:1px solid rgba(251,191,36,0.35); display:flex; justify-content:space-between; align-items:center; font-size:12px;"></div>
-      <div class="rules-top" id="rulesTopStrip">
-        <div id="rulesSummaryCharts"></div>
-        <div id="auditBox"></div>
-      </div>
-      <div class="rules-scroll">
-        <table class="data">
-          <thead>
-            <tr>
-              <th class="sortable" data-sort="order" onclick="toggleRuleSort('order')">#<span class="sort-ind"></span></th>
-              <th class="sortable" data-sort="action" onclick="toggleRuleSort('action')">Action<span class="sort-ind"></span></th>
-              <th class="sortable" data-sort="interface" onclick="toggleRuleSort('interface')">Interface<span class="sort-ind"></span></th>
-              <th class="sortable" data-sort="protocol" onclick="toggleRuleSort('protocol')">Proto<span class="sort-ind"></span></th>
-              <th class="sortable" data-sort="src" onclick="toggleRuleSort('src')">Source<span class="sort-ind"></span></th>
-              <th class="sortable" data-sort="dst" onclick="toggleRuleSort('dst')">Destination<span class="sort-ind"></span></th>
-              <th class="sortable" data-sort="dst_port" onclick="toggleRuleSort('dst_port')">Port<span class="sort-ind"></span></th>
-              <th class="sortable" data-sort="hits" onclick="toggleRuleSort('hits')">Hits<span class="sort-ind"></span></th>
-              <th class="sortable" data-sort="description" onclick="toggleRuleSort('description')">Description<span class="sort-ind"></span></th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody id="rulesTbody"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- 5. MSP FLEET, DRIFT & SNAPSHOTS WORKSPACE -->
-    <section id="tab-msp" class="tab-pane hidden">
-      <div class="subbar">
-        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-          <div class="pill-group" id="mspSubTabs">
-            <button class="pill active" onclick="switchMspView('fleet', this)">Fleet &amp; Drift</button>
-            <button class="pill" onclick="switchMspView('snaps', this)">Snapshots &amp; Diff</button>
           </div>
-          <div id="mspFleetActions" style="display:flex; gap:6px; align-items:center;">
-            <button class="btn btn-primary" onclick="openModal('addTargetModal')">+ Add Firewall Target</button>
-            <button class="btn" onclick="syncAllTargets()">Sync All</button>
-            <button class="btn" onclick="openAlertModal()">Alert Webhooks</button>
+          <div class="splitter" data-split-target="topoInspector" role="separator" aria-orientation="vertical" aria-label="Resize topology inspector"></div>
+          <aside class="split-side" id="topoInspector" aria-label="Topology inspector">
+            <div class="skel-stack"><div class="skeleton-line"></div><div class="skeleton-line" style="width:70%"></div></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 2. ZONE MATRIX WORKSPACE -->
+      <section id="tab-matrix" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-btn-matrix" tabindex="0">
+        <div class="subbar">
+          <div class="subbar-group">
+            <div class="pill-group" id="matrixFilterGroup" role="group" aria-label="Matrix cell filter">
+              <button type="button" class="pill active" data-matrix-filter="all" aria-pressed="true">All Cells</button>
+              <button type="button" class="pill" data-matrix-filter="allow" aria-pressed="false">Allowed</button>
+              <button type="button" class="pill" data-matrix-filter="block" aria-pressed="false">Blocked / Deny</button>
+            </div>
+            <label for="matrixCompact" class="check-label" style="font-size:12px; color:var(--text-secondary);">
+              <input type="checkbox" id="matrixCompact" /> Compact density
+            </label>
           </div>
-          <div id="mspDiffActions" class="hidden" style="display:flex; gap:8px; align-items:center;">
-            <span style="font-size:12px; color:var(--muted);">Compare:</span>
-            <select id="diffA"></select>
-            <span style="color:var(--muted)">→</span>
-            <select id="diffB"></select>
-            <button class="btn btn-primary" onclick="runDiff()">Run Diff</button>
+          <div class="subbar-group">
+            <span class="text-muted" style="font-size:11.5px;">Select a cell to inspect rules or simulate</span>
+            <button type="button" class="btn btn-icon-sm" data-toggle-side="matrixInspector" aria-label="Toggle zone matrix inspector" title="Toggle inspector">◧</button>
           </div>
         </div>
-        <span id="mspStatusMsg" style="font-size:11.5px; color:var(--muted); font-family:var(--mono);">No targets enrolled (poller idle)</span>
-      </div>
+        <div class="split">
+          <div class="split-main">
+            <div class="matrix-scroll"><table class="matrix" id="matrixTable" aria-label="Zone reachability matrix"></table></div>
+          </div>
+          <div class="splitter" data-split-target="matrixInspector" role="separator" aria-orientation="vertical" aria-label="Resize matrix inspector"></div>
+          <aside class="split-side" id="matrixInspector" aria-label="Zone matrix inspector">
+            <div class="sheet-handle">
+              <h2 class="insp-title">Matrix Inspector</h2>
+              <button type="button" class="btn btn-icon-sm" data-toggle-side="matrixInspector" aria-label="Close inspector">×</button>
+            </div>
+            <h2 class="insp-title insp-title-desktop">Zone Matrix Inspector</h2>
+            <p class="text-muted" style="margin:0; font-size:12px;">Click any matrix cell to inspect matching pass/block rules, port summaries, and launch a packet simulation.</p>
+          </aside>
+        </div>
+      </section>
 
-      <!-- Sub-view A: Fleet Dashboard -->
-      <div id="mspViewFleet" style="flex:1; min-height:0; overflow:auto; padding:14px 16px;">
-        <table class="data">
-          <thead>
-            <tr>
-              <th class="sortable" data-fsort="client_name" onclick="toggleFleetSort('client_name')">Client<span class="sort-ind"></span></th>
-              <th class="sortable" data-fsort="site_name" onclick="toggleFleetSort('site_name')">Site<span class="sort-ind"></span></th>
-              <th class="sortable" data-fsort="url" onclick="toggleFleetSort('url')">Endpoint<span class="sort-ind"></span></th>
-              <th class="sortable" data-fsort="last_score" onclick="toggleFleetSort('last_score')">Score<span class="sort-ind"></span></th>
-              <th class="sortable" data-fsort="last_findings" onclick="toggleFleetSort('last_findings')">Findings<span class="sort-ind"></span></th>
-              <th class="sortable" data-fsort="drift_status" onclick="toggleFleetSort('drift_status')">Drift Status<span class="sort-ind"></span></th>
-              <th class="sortable" data-fsort="last_sync_at" onclick="toggleFleetSort('last_sync_at')">Last Sync<span class="sort-ind"></span></th>
-              <th>Poll</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="fleetTbody"></tbody>
-        </table>
-      </div>
+      <!-- 3. PACKET TESTER WORKSPACE -->
+      <section id="tab-sim" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-btn-sim" tabindex="0">
+        <div class="split">
+          <div class="sim-left">
+            <form id="simForm">
+              <h2 class="insp-sec">Packet Query</h2>
+              <div class="form-row"><label for="simIface">Ingress Interface</label><select id="simIface"></select></div>
+              <div class="form-row"><label for="simSrc">Source IP</label><input id="simSrc" value="192.168.30.50" spellcheck="false" autocomplete="off" /></div>
+              <div class="form-row"><label for="simDst">Destination IP</label><input id="simDst" value="192.168.20.10" spellcheck="false" autocomplete="off" /></div>
+              <div class="form-row"><label for="simProto">Protocol</label>
+                <select id="simProto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select>
+              </div>
+              <div class="form-row"><label for="simPort">Destination Port (optional)</label><input id="simPort" value="443" inputmode="numeric" spellcheck="false" autocomplete="off" /></div>
+              <button type="submit" class="btn btn-primary" id="btnRunSim" style="width:100%;">Trace Packet Path</button>
+            </form>
+            <h3 class="insp-sec" style="margin-top:16px;">Quick Presets</h3>
+            <div id="simPresets" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
+          <div class="sim-right" id="simOutput">
+            <p class="text-muted" style="margin:0; font-size:12.5px;">Enter a 5-tuple and ingress interface, or choose a preset to trace NAT, floating rules, and interface rules.</p>
+          </div>
+        </div>
+      </section>
 
-      <!-- Sub-view B: Snapshots & Diff -->
-      <div id="mspViewSnaps" class="split hidden">
-        <div class="split-main" style="overflow-y:auto; padding:12px 16px;">
-          <div class="insp-sec">Saved Snapshots</div>
-          <table class="data">
+      <!-- 4. RULES & AUDIT WORKSPACE -->
+      <section id="tab-rules" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-btn-rules" tabindex="0">
+        <div class="subbar">
+          <div class="subbar-group">
+            <label for="complianceProfileSelect" class="sr-only">Compliance audit profile</label>
+            <select id="complianceProfileSelect" style="font-weight:500;">
+              <option value="standard">Profile: Standard Hygiene</option>
+              <option value="cyber_insurance">Profile: Cyber-Insurance</option>
+              <option value="cis">Profile: CIS Benchmark</option>
+              <option value="pci_dss">Profile: PCI-DSS (heuristic subset)</option>
+            </select>
+            <label for="ruleSearch" class="sr-only">Filter rules</label>
+            <input id="ruleSearch" type="search" placeholder="Filter IP, port, descr..." style="min-width:210px;" spellcheck="false" autocomplete="off" />
+            <label for="ruleIfaceFilter" class="sr-only">Filter by interface</label>
+            <select id="ruleIfaceFilter"><option value="">All interfaces</option></select>
+            <label for="showAuto" class="check-label" style="font-size:12px; color:var(--text-secondary);">
+              <input type="checkbox" id="showAuto" /> Auto rules
+            </label>
+          </div>
+          <div class="subbar-group">
+            <button type="button" class="btn btn-sm" id="btnWhatIf" data-action="toggle-whatif">What-If Sandbox</button>
+            <button type="button" class="btn btn-sm" id="btnPrune" data-action="toggle-prune">Safe-to-Prune</button>
+            <button type="button" class="btn btn-sm" data-action="toggle-rules-top">Audit &amp; Stats</button>
+            <button type="button" class="btn btn-sm" data-action="open-alias-drawer">Aliases &amp; NAT</button>
+          </div>
+        </div>
+        <div id="whatIfBanner" class="rules-banner rules-banner-whatif hidden"></div>
+        <div id="pruneBanner" class="rules-banner rules-banner-prune hidden"></div>
+        <div class="rules-top" id="rulesTopStrip">
+          <div id="rulesSummaryCharts"><div class="skel-stack" style="padding:4px 0;"><div class="skeleton-line"></div><div class="skeleton-line" style="width:60%"></div></div></div>
+          <div id="auditBox" tabindex="-1"><div class="skel-stack" style="padding:4px 0;"><div class="skeleton-line" style="width:85%"></div></div></div>
+        </div>
+        <div class="rules-scroll table-scroll">
+          <table class="data" aria-label="Firewall filter rules">
             <thead>
               <tr>
-                <th class="sortable" data-ssort="id" onclick="toggleSnapSort('id')">ID<span class="sort-ind"></span></th>
-                <th class="sortable" data-ssort="client_name" onclick="toggleSnapSort('client_name')">Client<span class="sort-ind"></span></th>
-                <th class="sortable" data-ssort="hostname" onclick="toggleSnapSort('hostname')">Hostname<span class="sort-ind"></span></th>
-                <th class="sortable" data-ssort="platform" onclick="toggleSnapSort('platform')">Platform<span class="sort-ind"></span></th>
-                <th class="sortable" data-ssort="source" onclick="toggleSnapSort('source')">Source<span class="sort-ind"></span></th>
-                <th class="sortable" data-ssort="rule_count" onclick="toggleSnapSort('rule_count')">Rules<span class="sort-ind"></span></th>
-                <th class="sortable" data-ssort="captured_at" onclick="toggleSnapSort('captured_at')">Captured<span class="sort-ind"></span></th>
-                <th>Action</th>
+                <th aria-sort="ascending" data-sort="order"><button type="button" class="sort-btn" data-sort-col="order" data-sort-group="rules" aria-label="Sort by rule order">#<span class="sort-ind" aria-hidden="true">▲</span></button></th>
+                <th aria-sort="none" data-sort="action"><button type="button" class="sort-btn" data-sort-col="action" data-sort-group="rules">Action<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-sort="interface"><button type="button" class="sort-btn" data-sort-col="interface" data-sort-group="rules">Zone<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-sort="src"><button type="button" class="sort-btn" data-sort-col="src" data-sort-group="rules">Source<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-sort="dst"><button type="button" class="sort-btn" data-sort-col="dst" data-sort-group="rules">Destination<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-sort="dst_port"><button type="button" class="sort-btn" data-sort-col="dst_port" data-sort-group="rules">Proto / Port<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-sort="hits"><button type="button" class="sort-btn" data-sort-col="hits" data-sort-group="rules">Hits<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-sort="description"><button type="button" class="sort-btn" data-sort-col="description" data-sort-group="rules">Description<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th class="th-plain">Actions</th>
               </tr>
             </thead>
-            <tbody id="snapTbody"></tbody>
+            <tbody id="rulesTbody"></tbody>
           </table>
         </div>
-        <div class="splitter" onmousedown="startSplitDrag(event, 'diffSide')"></div>
-        <aside class="split-side" id="diffSide" style="width:480px;">
-          <div class="insp-title"><span>Snapshot Diff Viewer</span></div>
-          <div id="diffOut" style="font-size:12.5px; color:var(--muted);">Select two snapshots above and click <b>Run Diff</b> to view added, removed, and modified rules side by side.</div>
-        </aside>
-      </div>
-    </section>
+      </section>
 
-    <!-- 6. GEO-IP & LIVE TRAFFIC WORKSPACE -->
-    <section id="tab-geo" class="tab-pane hidden">
-      <div class="subbar">
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-          <div class="pill-group" id="geoViewGroup">
-            <button class="pill active" onclick="setGeoView('split', this)">Split</button>
-            <button class="pill" onclick="setGeoView('map', this)">Map</button>
-            <button class="pill" onclick="setGeoView('logs', this)">Logs</button>
-          </div>
-          <div class="pill-group" id="geoModeGroup">
-            <button class="pill active" onclick="setGeoMode('2d', this)">2D Map</button>
-            <button class="pill" onclick="setGeoMode('3d', this)">3D Globe</button>
-          </div>
-          <div class="pill-group" id="geoSourceGroup">
-            <button class="pill" data-src="live" onclick="setGeoSourceMode('live', this)">Live OPNsense</button>
-            <button class="pill active" data-src="demo" onclick="setGeoSourceMode('demo', this)">Demo (RFC 5737)</button>
-          </div>
-          <span id="geoSourceBadge" class="geo-status-pill geo-status-demo"><span class="geo-status-dot"></span><span>Synthetic Demo · RFC 5737</span></span>
-          <button class="btn" id="geoPollBtn" onclick="toggleGeoPoll()" title="Toggle 5-second auto-refresh" style="padding:4px 9px; font-size:11px;">Resume Poll (5s)</button>
-          <span id="geoFreshness" style="font-family:var(--mono); font-size:11px; color:var(--muted);">Updated --:--:--</span>
-        </div>
-        <div style="display:flex; gap:6px; align-items:center;">
-          <button class="btn" onclick="openGeoPushModal(false)">Preview Push</button>
-          <button class="btn btn-primary" onclick="openGeoPushModal(true)">Push to OPNsense</button>
-        </div>
-      </div>
-
-      <div id="geoNoticeBar" class="geo-notice hidden"></div>
-
-      <div class="geo-staging-wrap">
-        <div class="geo-impact-row">
-          <div id="geoImpactBar" style="min-width:0;"></div>
-          <div style="display:flex; gap:6px; align-items:center; flex-shrink:0;">
-            <button class="btn" id="geoUndoBtn" onclick="undoGeoStage()" disabled style="padding:3px 9px; font-size:11px;">Undo</button>
-            <button class="btn" id="geoClearBtn" onclick="clearGeoStage()" disabled style="padding:3px 9px; font-size:11px;">Clear Staged</button>
-          </div>
-        </div>
-        <div id="geoCountryBar" class="geo-country-strip"></div>
-      </div>
-
-      <div class="split">
-        <div class="split-main" id="geoMapPane">
-          <div class="topo-wrap" id="geoCanvasWrap" style="display:flex; align-items:center; justify-content:center;">
-            <div class="geo-map-controls" id="geoMapControls">
-              <button class="btn hidden" id="geoSpinBtn" onclick="toggleGlobeSpin()" title="Toggle globe rotation">Pause Spin</button>
-              <button class="btn" onclick="zoomGeoView(0.8)" title="Zoom out">−</button>
-              <span id="geoZoomPct" class="geo-zoom-readout">100%</span>
-              <button class="btn" onclick="zoomGeoView(1.25)" title="Zoom in">+</button>
-              <button class="btn" onclick="resetGeoView()" title="Reset view">Reset</button>
+      <!-- 5. FLEET & SNAPSHOTS WORKSPACE -->
+      <section id="tab-msp" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-btn-msp" tabindex="0">
+        <div class="subbar">
+          <div class="subbar-group">
+            <div class="pill-group" id="mspSubTabs" role="tablist" aria-label="Fleet and snapshots views">
+              <button type="button" class="pill active" role="tab" id="msp-tab-fleet" data-msp-view="fleet" aria-controls="mspViewFleet" aria-selected="true" tabindex="0">Fleet &amp; Drift</button>
+              <button type="button" class="pill" role="tab" id="msp-tab-snaps" data-msp-view="snaps" aria-controls="mspViewSnaps" aria-selected="false" tabindex="-1">Snapshots &amp; Diff</button>
             </div>
-            <svg id="geoSvg" role="img" aria-label="Geo-IP live traffic map" viewBox="0 0 1000 500" style="width:100%; height:100%; display:block; cursor:grab;"></svg>
-            <canvas id="geoGlobeCanvas" class="hidden" style="width:100%; height:100%; cursor:grab;"></canvas>
-            <div id="geoTooltip" class="hidden"></div>
-          </div>
-          <div class="topo-legend">
-            <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center;">
-              <span><i class="dot" style="background:var(--emerald)"></i>Allowed traffic</span>
-              <span><i class="dot" style="background:var(--rose)"></i>Blocked traffic</span>
-              <span><i class="dot" style="background:transparent; border:2px solid var(--amber);"></i>Staged block</span>
-              <span><i class="dot" style="background:var(--cyan)"></i>Firewall</span>
+            <div id="mspFleetActions" class="subbar-group">
+              <button type="button" class="btn btn-primary btn-sm" data-open-dialog="addTargetDialog">+ Add Target</button>
+              <button type="button" class="btn btn-sm" id="btnSyncAll" data-action="sync-all">Sync All</button>
+              <button type="button" class="btn btn-sm" data-action="open-alerts">Alert Webhooks</button>
             </div>
-            <span>Wheel: zoom · Drag: pan/rotate · Hover: inspect · Click marker: stage block</span>
+            <div id="mspDiffActions" class="subbar-group hidden">
+              <label for="diffA" class="text-muted" style="font-size:11.5px;">Compare</label>
+              <select id="diffA" aria-label="Baseline snapshot"></select>
+              <span class="text-muted">→</span>
+              <label for="diffB" class="sr-only">Target snapshot</label>
+              <select id="diffB" aria-label="Comparison snapshot"></select>
+              <button type="button" class="btn btn-primary btn-sm" id="btnRunDiff" data-action="run-diff">Run Diff</button>
+            </div>
           </div>
+          <span id="mspStatusMsg" class="mono text-muted" style="font-size:11px;">No targets enrolled</span>
         </div>
-        <div class="splitter" id="geoSplitter" onmousedown="startSplitDrag(event, 'geoLogPane')"></div>
-        <aside class="split-side" id="geoLogPane" style="width:min(450px, 38vw); padding:10px 12px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
-            <div class="pill-group" id="geoLogFilterGroup">
-              <button class="pill active" onclick="setGeoLogFilter('all', this)">All</button>
-              <button class="pill" onclick="setGeoLogFilter('pass', this)">Pass</button>
-              <button class="pill" onclick="setGeoLogFilter('block', this)">Block</button>
-              <button class="pill" onclick="setGeoLogFilter('staged', this)">Staged</button>
-            </div>
-            <span id="geoCountryFilterChip" class="hidden"></span>
-            <input id="geoLogSearch" placeholder="Filter IP, country, port, ASN..." style="flex:1; min-width:130px; font-size:11.5px; padding:5px 8px;" oninput="renderGeoLogs()" />
-          </div>
-          <div style="flex:1; min-height:0; overflow:auto;">
-            <table class="data" style="table-layout:fixed;">
+
+        <div id="mspViewFleet" role="tabpanel" aria-labelledby="msp-tab-fleet" style="flex:1; min-height:0; overflow:auto; padding:12px 14px;">
+          <table class="data" aria-label="Fleet firewall targets">
+            <thead>
+              <tr>
+                <th aria-sort="ascending" data-fsort="client_name"><button type="button" class="sort-btn" data-sort-col="client_name" data-sort-group="fleet">Client<span class="sort-ind" aria-hidden="true">▲</span></button></th>
+                <th aria-sort="none" data-fsort="site_name"><button type="button" class="sort-btn" data-sort-col="site_name" data-sort-group="fleet">Site<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-fsort="url"><button type="button" class="sort-btn" data-sort-col="url" data-sort-group="fleet">Endpoint<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-fsort="last_score"><button type="button" class="sort-btn" data-sort-col="last_score" data-sort-group="fleet">Score<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-fsort="last_findings"><button type="button" class="sort-btn" data-sort-col="last_findings" data-sort-group="fleet">Findings<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-fsort="drift_status"><button type="button" class="sort-btn" data-sort-col="drift_status" data-sort-group="fleet">Drift<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none" data-fsort="last_sync_at"><button type="button" class="sort-btn" data-sort-col="last_sync_at" data-sort-group="fleet">Last Sync<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th class="th-plain">Poll</th>
+                <th class="th-plain">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="fleetTbody"></tbody>
+          </table>
+        </div>
+
+        <div id="mspViewSnaps" class="split hidden" role="tabpanel" aria-labelledby="msp-tab-snaps">
+          <div class="split-main table-scroll" style="padding:12px 14px;">
+            <h2 class="insp-sec">Saved Snapshots</h2>
+            <table class="data" aria-label="Saved firewall snapshots">
               <thead>
                 <tr>
-                  <th style="width:54px;">Act</th>
-                  <th style="width:66px;">Geo</th>
-                  <th style="width:152px;">Flow</th>
-                  <th>Rule</th>
-                  <th style="width:54px;"></th>
+                  <th aria-sort="descending" data-ssort="id"><button type="button" class="sort-btn" data-sort-col="id" data-sort-group="snaps">ID<span class="sort-ind" aria-hidden="true">▼</span></button></th>
+                  <th aria-sort="none" data-ssort="client_name"><button type="button" class="sort-btn" data-sort-col="client_name" data-sort-group="snaps">Client<span class="sort-ind" aria-hidden="true"></span></button></th>
+                  <th aria-sort="none" data-ssort="hostname"><button type="button" class="sort-btn" data-sort-col="hostname" data-sort-group="snaps">Hostname<span class="sort-ind" aria-hidden="true"></span></button></th>
+                  <th aria-sort="none" data-ssort="platform"><button type="button" class="sort-btn" data-sort-col="platform" data-sort-group="snaps">Platform<span class="sort-ind" aria-hidden="true"></span></button></th>
+                  <th aria-sort="none" data-ssort="source"><button type="button" class="sort-btn" data-sort-col="source" data-sort-group="snaps">Source<span class="sort-ind" aria-hidden="true"></span></button></th>
+                  <th aria-sort="none" data-ssort="rule_count"><button type="button" class="sort-btn" data-sort-col="rule_count" data-sort-group="snaps">Rules<span class="sort-ind" aria-hidden="true"></span></button></th>
+                  <th aria-sort="none" data-ssort="captured_at"><button type="button" class="sort-btn" data-sort-col="captured_at" data-sort-group="snaps">Captured<span class="sort-ind" aria-hidden="true"></span></button></th>
+                  <th class="th-plain">Actions</th>
                 </tr>
               </thead>
-              <tbody id="geoLogTbody"></tbody>
+              <tbody id="snapTbody"></tbody>
             </table>
           </div>
-        </aside>
-      </div>
-    </section>
-  </main>
-</div>
+          <div class="splitter" data-split-target="diffSide" role="separator" aria-orientation="vertical" aria-label="Resize diff viewer"></div>
+          <aside class="split-side split-side-wide" id="diffSide" aria-label="Snapshot diff viewer">
+            <div class="sheet-handle">
+              <h2 class="insp-title">Snapshot Diff</h2>
+              <button type="button" class="btn btn-icon-sm" data-toggle-side="diffSide" aria-label="Close diff viewer">×</button>
+            </div>
+            <h2 class="insp-title insp-title-desktop">Snapshot Diff Viewer</h2>
+            <div id="diffOut" class="text-muted" style="font-size:12px;">Select two snapshots above and run diff to inspect added, removed, and modified rules.</div>
+          </aside>
+        </div>
+      </section>
 
-<!-- Floating Global Popover (Node Rules & Alias Resolution) -->
-<div id="globalPopover" class="hidden"></div>
+      <!-- 6. GEO-IP & LIVE TRAFFIC WORKSPACE -->
+      <section id="tab-geo" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-btn-geo" tabindex="0">
+        <div id="geoNoticeBar" class="geo-notice hidden" role="status"></div>
+        <div class="split">
+          <div class="split-main" id="geoMapPane">
+            <div class="geo-canvas-wrap" id="geoCanvasWrap">
+              <div class="canvas-float-bar">
+                <div class="float-cluster">
+                  <div class="pill-group" id="geoViewGroup" role="group" aria-label="Geo view layout">
+                    <button type="button" class="pill active" data-geo-view="split" aria-pressed="true">Split</button>
+                    <button type="button" class="pill" data-geo-view="map" aria-pressed="false">Map</button>
+                    <button type="button" class="pill" data-geo-view="logs" aria-pressed="false">Logs</button>
+                  </div>
+                  <div class="pill-group" id="geoModeGroup" role="group" aria-label="Map projection">
+                    <button type="button" class="pill active" data-geo-mode="2d" aria-pressed="true">2D</button>
+                    <button type="button" class="pill" data-geo-mode="3d" aria-pressed="false">3D</button>
+                  </div>
+                  <div class="pill-group" id="geoSourceGroup" role="group" aria-label="Traffic source">
+                    <button type="button" class="pill" data-src="live" data-geo-src="live" aria-pressed="false">Live</button>
+                    <button type="button" class="pill active" data-src="demo" data-geo-src="demo" aria-pressed="true">Demo</button>
+                  </div>
+                  <span id="geoSourceBadge" class="geo-status-pill geo-status-demo"><span class="geo-status-dot"></span><span>Demo · RFC 5737</span></span>
+                  <button type="button" class="btn btn-sm" id="geoPollBtn" data-action="geo-poll">Poll 5s</button>
+                  <span id="geoFreshness" class="mono text-muted" style="font-size:10.5px; padding:0 4px;">--:--:--</span>
+                </div>
 
-<!-- Slide-over Aliases & NAT Inspector Drawer -->
-<div id="aliasNatDrawer" class="drawer-bg hidden" onclick="if(event.target===this) closeAliasNatDrawer()">
-  <div class="drawer">
-    <div style="display:flex; justify-content:space-between; align-items:center;">
-      <h3 style="font-size:16px;">Aliases &amp; NAT Rules</h3>
-      <button class="btn" onclick="closeAliasNatDrawer()">Close</button>
-    </div>
-    <div id="aliasNatContent"></div>
+                <div class="float-cluster">
+                  <button type="button" class="btn btn-sm hidden" id="geoSpinBtn" data-action="geo-spin">Pause Spin</button>
+                  <button type="button" class="btn btn-icon-sm" data-geo-zoom="0.8" aria-label="Zoom out map" title="Zoom out">−</button>
+                  <span id="geoZoomPct" class="zoom-readout">100%</span>
+                  <button type="button" class="btn btn-icon-sm" data-geo-zoom="1.25" aria-label="Zoom in map" title="Zoom in">+</button>
+                  <button type="button" class="btn btn-sm" data-action="geo-reset">Reset</button>
+                  <button type="button" class="btn btn-sm btn-primary" data-action="geo-push-open">Push…</button>
+                </div>
+              </div>
+              <svg id="geoSvg" role="img" aria-label="Geo-IP live traffic world map" viewBox="0 0 1000 500"></svg>
+              <canvas id="geoGlobeCanvas" class="hidden" aria-label="3D Geo-IP globe"></canvas>
+              <div id="geoTooltip" class="geo-tooltip hidden" role="tooltip"></div>
+            </div>
+
+            <div class="geo-staging-dock">
+              <div class="geo-impact-row">
+                <div id="geoImpactBar" style="min-width:0;"></div>
+                <div class="subbar-group">
+                  <button type="button" class="btn btn-sm" id="geoUndoBtn" data-action="geo-undo" disabled>Undo</button>
+                  <button type="button" class="btn btn-sm" id="geoClearBtn" data-action="geo-clear" disabled>Clear</button>
+                </div>
+              </div>
+              <div id="geoCountryBar" class="geo-country-strip" aria-label="Traffic by country"></div>
+            </div>
+
+            <div class="topo-legend">
+              <div class="legend-items">
+                <span><i class="dot" style="background:var(--allow)"></i>Allowed</span>
+                <span><i class="dot" style="background:var(--block)"></i>Blocked</span>
+                <span><i class="dot dot-ring"></i>Staged</span>
+                <span><i class="dot" style="background:var(--accent)"></i>Firewall</span>
+              </div>
+              <span class="legend-hint">Wheel: zoom · Drag: pan/rotate · Click marker: stage block</span>
+            </div>
+          </div>
+
+          <div class="splitter" id="geoSplitter" data-split-target="geoLogPane" role="separator" aria-orientation="vertical" aria-label="Resize Geo-IP log stream"></div>
+          <aside class="split-side geo-log-side" id="geoLogPane" aria-label="Geo-IP traffic log stream">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+              <div class="pill-group" id="geoLogFilterGroup" role="group" aria-label="Filter log events">
+                <button type="button" class="pill active" data-geo-log-filter="all" aria-pressed="true">All</button>
+                <button type="button" class="pill" data-geo-log-filter="pass" aria-pressed="false">Pass</button>
+                <button type="button" class="pill" data-geo-log-filter="block" aria-pressed="false">Block</button>
+                <button type="button" class="pill" data-geo-log-filter="staged" aria-pressed="false">Staged</button>
+              </div>
+              <span id="geoCountryFilterChip" class="hidden"></span>
+              <label for="geoLogSearch" class="sr-only">Filter traffic logs</label>
+              <input id="geoLogSearch" type="search" placeholder="Filter IP, CC, port, ASN..." style="flex:1; min-width:130px;" spellcheck="false" autocomplete="off" />
+            </div>
+            <div style="flex:1; min-height:0; overflow:auto; overscroll-behavior:contain;">
+              <table class="data" aria-label="Live Geo-IP filter log events">
+                <thead>
+                  <tr>
+                    <th class="th-plain">Act</th>
+                    <th class="th-plain">Geo</th>
+                    <th class="th-plain">Flow</th>
+                    <th class="th-plain">Rule</th>
+                    <th class="th-plain">Trace</th>
+                  </tr>
+                </thead>
+                <tbody id="geoLogTbody"></tbody>
+              </table>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </main>
   </div>
+
+  <!-- Mobile Bottom Navigation Bar (<= 900px) -->
+  <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="Mobile workspace navigation">
+    <button type="button" class="mob-tab active" data-tab="topo" aria-label="Topology" aria-current="page">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.3 10.9L15.7 7.1M8.3 13.1l7.4 3.8"/></svg>
+      <span>Topo</span>
+    </button>
+    <button type="button" class="mob-tab" data-tab="matrix" aria-label="Matrix">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/></svg>
+      <span>Matrix</span>
+    </button>
+    <button type="button" class="mob-tab" data-tab="sim" aria-label="Trace packet tester">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 12h11M11 7l5 5-5 5M19 6v12"/></svg>
+      <span>Trace</span>
+    </button>
+    <button type="button" class="mob-tab" data-tab="rules" aria-label="Rules and Audit">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="5" cy="6" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="5" cy="18" r="1"/></svg>
+      <span>Rules</span>
+    </button>
+    <button type="button" class="mob-tab" data-tab="msp" aria-label="Fleet and Snapshots">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/></svg>
+      <span>Fleet</span>
+    </button>
+    <button type="button" class="mob-tab" data-tab="geo" aria-label="Geo-IP Live">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+      <span>Geo</span>
+    </button>
+  </nav>
 </div>
 
-<!-- Geo-IP Push Preview Modal -->
-<div id="geoPushModal" class="modal-bg hidden" onclick="if(event.target===this) closeModal('geoPushModal')">
-  <div class="modal" style="width:min(680px,94vw);">
-    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
-      <h3 style="margin:0;">OPNsense Geo-IP Push Preview</h3>
-      <span id="geoPushScopeBadge" class="chip" style="font-weight:700;">Alias Only</span>
+<!-- Export Menu Popover -->
+<div id="exportMenu" class="dropdown-menu hidden" role="menu" aria-label="Export options">
+  <a class="menu-item" role="menuitem" id="btnExportPdf" href="/api/export/report" target="_blank" rel="noopener noreferrer">
+    <span>Print / PDF Report</span>
+    <span class="text-muted mono" style="font-size:10px;">HTML</span>
+  </a>
+  <a class="menu-item" role="menuitem" id="btnExportMd" href="/api/export/markdown" download="gateview-audit.md">
+    <span>Audit Summary</span>
+    <span class="text-muted mono" style="font-size:10px;">.md</span>
+  </a>
+  <button type="button" class="menu-item" role="menuitem" data-action="export-svg">
+    <span>Topology Diagram</span>
+    <span class="text-muted mono" style="font-size:10px;">.svg</span>
+  </button>
+</div>
+
+<!-- Floating Global Popover (Alias / Node Rules) -->
+<div id="globalPopover" class="floating-popover hidden" role="dialog" aria-label="Details popup"></div>
+
+<!-- Contextual Row Action Overflow Menu -->
+<div id="rowActionMenu" class="dropdown-menu hidden" role="menu" aria-label="Row actions"></div>
+
+<!-- Native Dialog: Unified Connect / Upload -->
+<dialog id="connectDialog" class="app-dialog" aria-labelledby="connectDialogTitle">
+  <div class="dialog-panel">
+    <div class="dialog-hdr">
+      <h2 id="connectDialogTitle">Connect Firewall / Upload XML</h2>
+      <button type="button" class="btn btn-icon-sm" data-close-dialog="connectDialog" aria-label="Close dialog">×</button>
     </div>
-    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; font-size:12px;">
-      <span style="color:var(--muted); font-weight:600;">Push Scope:</span>
-      <div class="pill-group" id="geoPushModeGroup">
-        <button class="pill active" data-pmode="alias_only" onclick="setGeoPushMode('alias_only')">Alias Only (Gateview_GeoIP_Block)</button>
-        <button class="pill" data-pmode="alias_and_rule" onclick="setGeoPushMode('alias_and_rule')">Alias + WAN Block Rule</button>
+
+    <div class="pill-group" id="connectTablist" role="tablist" aria-label="Import source">
+      <button type="button" class="pill active" role="tab" id="connect-tab-api" data-connect-tab="api" aria-controls="connectPanelApi" aria-selected="true" tabindex="0">Live OPNsense API</button>
+      <button type="button" class="pill" role="tab" id="connect-tab-xml" data-connect-tab="xml" aria-controls="connectPanelXml" aria-selected="false" tabindex="-1">Upload config.xml</button>
+    </div>
+
+    <form id="connectApiForm" role="tabpanel" aria-labelledby="connect-tab-api">
+      <div id="connectPanelApi">
+        <div class="form-row"><label for="apiClientName">Client / Site Label (optional)</label><input id="apiClientName" placeholder="e.g. Primary Firewall" autocomplete="off" /></div>
+        <div class="form-row"><label for="apiUrl">OPNsense URL</label><input id="apiUrl" placeholder="https://192.168.1.1" spellcheck="false" autocomplete="off" /></div>
+        <div class="form-row"><label for="apiKeyFile">Local API Key File (inside ~/.config/gateview/)</label><input id="apiKeyFile" placeholder="~/.config/gateview/opnsense-apikey.txt" spellcheck="false" autocomplete="off" /></div>
+        <div class="form-row"><label for="apiKey">Or API Key</label><input id="apiKey" placeholder="Leave blank if using key file" spellcheck="false" autocomplete="off" /></div>
+        <div class="form-row"><label for="apiSecret">Or API Secret</label><input id="apiSecret" type="password" placeholder="Leave blank if using key file" spellcheck="false" autocomplete="new-password" /></div>
+        <div class="form-row">
+          <label for="apiVerifyTls" class="check-label"><input type="checkbox" id="apiVerifyTls" checked /> Verify TLS certificate (uncheck for self-signed)</label>
+        </div>
+        <div id="apiErr" class="form-err" role="alert"></div>
+        <div class="dialog-foot">
+          <button type="button" class="btn" data-close-dialog="connectDialog">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btnConnectSubmit">Sync Live Firewall</button>
+        </div>
+      </div>
+    </form>
+
+    <div id="connectPanelXml" role="tabpanel" aria-labelledby="connect-tab-xml" class="hidden">
+      <div class="form-row"><label for="uploadClientName">Client / Site Label (optional)</label><input id="uploadClientName" placeholder="e.g. Acme Corp HQ or Homelab" autocomplete="off" /></div>
+      <div class="dropzone" id="xmlDropzone" tabindex="0" role="button" aria-label="Select or drop a config.xml file">
+        <div>Drop a <code>config.xml</code> file here or press Enter / click to browse</div>
+        <div class="text-muted" style="font-size:11px; margin-top:4px;">Up to 32 MB · parsed locally on this machine</div>
+        <label for="xmlFileInput" class="sr-only">Choose config.xml file</label>
+        <input type="file" id="xmlFileInput" accept=".xml,text/xml,application/xml" class="sr-only" />
+      </div>
+      <div id="uploadErr" class="form-err" role="alert"></div>
+      <div class="dialog-foot">
+        <button type="button" class="btn" data-close-dialog="connectDialog">Close</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- Native Dialog: Aliases & NAT Drawer -->
+<dialog id="aliasNatDialog" class="app-dialog drawer-dialog" aria-labelledby="aliasNatTitle">
+  <div class="dialog-panel">
+    <div class="dialog-hdr">
+      <h2 id="aliasNatTitle">Aliases &amp; NAT Rules</h2>
+      <button type="button" class="btn btn-sm" data-close-dialog="aliasNatDialog">Close</button>
+    </div>
+    <div id="aliasNatContent" style="display:flex; flex-direction:column; gap:14px;"></div>
+  </div>
+</dialog>
+
+<!-- Native Dialog: Geo-IP Push Preview -->
+<dialog id="geoPushDialog" class="app-dialog app-dialog-wide" aria-labelledby="geoPushTitle">
+  <div class="dialog-panel">
+    <div class="dialog-hdr">
+      <h2 id="geoPushTitle">OPNsense Geo-IP Push Preview</h2>
+      <span id="geoPushScopeBadge" class="chip" style="font-weight:600;">Alias Only</span>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12px;">
+      <span class="text-muted">Push Scope:</span>
+      <div class="pill-group" id="geoPushModeGroup" role="group" aria-label="OPNsense push scope">
+        <button type="button" class="pill active" data-pmode="alias_only" aria-pressed="true">Alias Only</button>
+        <button type="button" class="pill" data-pmode="alias_and_rule" aria-pressed="false">Alias + WAN Block Rule</button>
       </div>
     </div>
     <div id="geoPushDiffBox" class="geo-push-diff"></div>
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
       <span class="insp-sec" style="margin:0;">OPNsense API / Config Snippet</span>
-      <button class="btn" id="geoCopySnippetBtn" onclick="copyGeoPushSnippet()" style="padding:3px 9px; font-size:11px;">Copy Snippet</button>
+      <button type="button" class="btn btn-sm" id="geoCopySnippetBtn" data-action="geo-copy-snippet">Copy Snippet</button>
     </div>
     <pre id="geoPushOutput" class="geo-push-pre"></pre>
-    <div id="geoPushStatusMsg" style="font-size:12px; margin-bottom:10px;"></div>
-    <div style="display:flex; justify-content:flex-end; gap:8px;">
-      <button class="btn" onclick="closeModal('geoPushModal')">Close</button>
-      <button class="btn btn-primary" id="geoExecutePushBtn" onclick="executeGeoIpPush()">Push to Live OPNsense</button>
+    <div id="geoPushStatusMsg" class="form-msg" role="status"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="geoPushDialog">Close</button>
+      <button type="button" class="btn btn-primary btn-hold" id="geoExecutePushBtn" data-hold-action="geo-push-exec"><span>Hold to Push Alias</span></button>
     </div>
   </div>
-</div>
+</dialog>
 
-<!-- Accept Risk Modal -->
-<div id="acceptRiskModal" class="modal-bg hidden" onclick="if(event.target===this) closeModal('acceptRiskModal')">
-  <div class="modal">
-    <h3>Accept Audit Risk</h3>
-    <div id="acceptRiskMeta" style="font-size:12px; color:var(--muted); margin-bottom:10px; font-family:var(--mono);"></div>
-    <div class="form-row"><label>Justification / Reason (required)</label><input id="accReason" placeholder="e.g. Intentional lab management rule" /></div>
-    <div class="form-row"><label>Accepted By</label><input id="accBy" value="admin" /></div>
-    <div class="form-row"><label>Expiry Date (optional, YYYY-MM-DD)</label><input id="accExpires" placeholder="2027-06-01" /></div>
-    <div id="accErr" style="color:var(--rose); font-size:12px; margin-bottom:8px;"></div>
-    <div style="display:flex; justify-content:flex-end; gap:8px;">
-      <button class="btn" onclick="closeModal('acceptRiskModal')">Cancel</button>
-      <button class="btn btn-primary" onclick="submitAcceptRisk()">Save Risk Acceptance</button>
+<!-- Native Dialog: Accept Risk -->
+<dialog id="acceptRiskDialog" class="app-dialog" aria-labelledby="acceptRiskTitle">
+  <form class="dialog-panel" id="acceptRiskForm">
+    <div class="dialog-hdr">
+      <h2 id="acceptRiskTitle">Accept Audit Risk</h2>
+      <button type="button" class="btn btn-icon-sm" data-close-dialog="acceptRiskDialog" aria-label="Close dialog">×</button>
     </div>
-  </div>
-</div>
+    <div id="acceptRiskMeta" class="mono text-muted" style="font-size:11.5px;"></div>
+    <div class="form-row"><label for="accReason">Justification / Reason (required)</label><input id="accReason" placeholder="e.g. Intentional lab management rule" autocomplete="off" /></div>
+    <div class="form-row"><label for="accBy">Accepted By</label><input id="accBy" value="admin" autocomplete="off" /></div>
+    <div class="form-row"><label for="accExpires">Expiry Date (optional, YYYY-MM-DD)</label><input id="accExpires" placeholder="2027-06-01" spellcheck="false" autocomplete="off" /></div>
+    <div id="accErr" class="form-err" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="acceptRiskDialog">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="btnAcceptSubmit">Save Risk Acceptance</button>
+    </div>
+  </form>
+</dialog>
 
-<!-- Add Fleet Target Modal -->
-<div id="addTargetModal" class="modal-bg hidden" onclick="if(event.target===this) closeModal('addTargetModal')">
-  <div class="modal">
-    <h3>Add OPNsense Fleet Target</h3>
-    <div class="form-row"><label>Client Name</label><input id="tgtClient" placeholder="e.g. Acme Corp" /></div>
-    <div class="form-row"><label>Site Name</label><input id="tgtSite" placeholder="e.g. Denver HQ" /></div>
-    <div class="form-row"><label>OPNsense URL</label><input id="tgtUrl" placeholder="https://192.168.1.1" /></div>
-    <div class="form-row"><label>API Key File (must be inside ~/.config/gateview/)</label><input id="tgtKeyFile" placeholder="~/.config/gateview/opnsense-apikey.txt" /></div>
-    <div class="form-row"><label>Auto-Poll Interval (minutes, 0 = manual)</label><input id="tgtPoll" type="number" value="60" /></div>
+<!-- Native Dialog: Add Fleet Target -->
+<dialog id="addTargetDialog" class="app-dialog" aria-labelledby="addTargetTitle">
+  <form class="dialog-panel" id="addTargetForm">
+    <div class="dialog-hdr">
+      <h2 id="addTargetTitle">Add OPNsense Fleet Target</h2>
+      <button type="button" class="btn btn-icon-sm" data-close-dialog="addTargetDialog" aria-label="Close dialog">×</button>
+    </div>
+    <div class="form-row"><label for="tgtClient">Client Name</label><input id="tgtClient" placeholder="e.g. Acme Corp" autocomplete="off" /></div>
+    <div class="form-row"><label for="tgtSite">Site Name</label><input id="tgtSite" placeholder="e.g. Denver HQ" autocomplete="off" /></div>
+    <div class="form-row"><label for="tgtUrl">OPNsense URL</label><input id="tgtUrl" placeholder="https://192.168.1.1" spellcheck="false" autocomplete="off" /></div>
+    <div class="form-row"><label for="tgtKeyFile">API Key File (inside ~/.config/gateview/)</label><input id="tgtKeyFile" placeholder="~/.config/gateview/opnsense-apikey.txt" spellcheck="false" autocomplete="off" /></div>
+    <div class="form-row"><label for="tgtPoll">Auto-Poll Interval (minutes, 0 = manual)</label><input id="tgtPoll" type="number" min="0" value="60" /></div>
     <div class="form-row">
-      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
-        <input type="checkbox" id="tgtInsecure" style="width:auto;" /> Allow self-signed TLS certificate
-      </label>
+      <label for="tgtInsecure" class="check-label"><input type="checkbox" id="tgtInsecure" /> Allow self-signed TLS certificate</label>
     </div>
-    <div id="tgtErr" style="color:var(--rose); font-size:12px; margin-bottom:8px;"></div>
-    <div style="display:flex; justify-content:flex-end; gap:8px;">
-      <button class="btn" onclick="closeModal('addTargetModal')">Cancel</button>
-      <button class="btn btn-primary" onclick="submitAddTarget()">Save Target</button>
+    <div id="tgtErr" class="form-err" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="addTargetDialog">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="btnTargetSubmit">Save Target</button>
     </div>
-  </div>
-</div>
+  </form>
+</dialog>
 
-<!-- Alert Webhook Settings Modal -->
-<div id="alertModal" class="modal-bg hidden" onclick="if(event.target===this) closeModal('alertModal')">
-  <div class="modal">
-    <h3>Drift &amp; Security Alert Webhooks</h3>
-    <div class="form-row">
-      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
-        <input type="checkbox" id="alEnabled" style="width:auto;" /> Enable outgoing alert webhooks
-      </label>
+<!-- Native Dialog: Alert Webhook Settings -->
+<dialog id="alertDialog" class="app-dialog" aria-labelledby="alertDialogTitle">
+  <form class="dialog-panel" id="alertForm">
+    <div class="dialog-hdr">
+      <h2 id="alertDialogTitle">Drift &amp; Security Alert Webhooks</h2>
+      <button type="button" class="btn btn-icon-sm" data-close-dialog="alertDialog" aria-label="Close dialog">×</button>
     </div>
-    <div class="form-row"><label>Webhook Format</label>
+    <div class="form-row">
+      <label for="alEnabled" class="check-label"><input type="checkbox" id="alEnabled" /> Enable outgoing alert webhooks</label>
+    </div>
+    <div class="form-row"><label for="alType">Webhook Format</label>
       <select id="alType"><option value="ntfy">ntfy</option><option value="slack">Slack / Discord compatible</option><option value="json">Generic JSON POST</option></select>
     </div>
-    <div class="form-row"><label>Webhook URL</label><input id="alUrl" placeholder="https://ntfy.sh/your-topic or Slack webhook URL" /></div>
-    <div class="form-row">
-      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" id="alDrift" style="width:auto;" /> Alert on firewall config drift</label>
-    </div>
-    <div class="form-row">
-      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" id="alHigh" style="width:auto;" /> Alert on Critical or High audit findings</label>
-    </div>
-    <div id="alMsg" style="font-size:12px; margin-bottom:8px; color:var(--cyan);"></div>
-    <div style="display:flex; justify-content:flex-end; gap:8px;">
-      <button class="btn" onclick="testAlertWebhook()">Send Test</button>
-      <button class="btn" onclick="closeModal('alertModal')">Close</button>
-      <button class="btn btn-primary" onclick="saveAlertSettings()">Save Settings</button>
-    </div>
-  </div>
-</div>
-
-<!-- Upload XML Modal -->
-<div id="uploadModal" class="modal-bg hidden" onclick="if(event.target===this) closeModal('uploadModal')">
-  <div class="modal">
-    <h3>Upload OPNsense or pfSense config.xml</h3>
-    <div class="form-row"><label>Client / Site Label (optional)</label><input id="uploadClientName" placeholder="e.g. Acme Corp HQ or Homelab" /></div>
-    <div class="dropzone" onclick="document.getElementById('xmlFileInput').click()">
-      Click to select a <code>config.xml</code> file (up to 32 MB, parsed 100% locally)
-      <input type="file" id="xmlFileInput" accept=".xml" style="display:none" onchange="handleXmlFile(this.files[0])" />
-    </div>
-    <div style="text-align:right"><button class="btn" onclick="closeModal('uploadModal')">Close</button></div>
-  </div>
-</div>
-
-<!-- Connect OPNsense Modal -->
-<div id="opnsenseModal" class="modal-bg hidden" onclick="if(event.target===this) closeModal('opnsenseModal')">
-  <div class="modal">
-    <h3>Connect Live OPNsense REST API</h3>
-    <div class="form-row"><label>Client / Site Label (optional)</label><input id="apiClientName" placeholder="e.g. Primary Firewall" /></div>
-    <div class="form-row"><label>OPNsense URL</label><input id="apiUrl" placeholder="https://192.168.1.1" /></div>
-    <div class="form-row"><label>Local API Key File Path (must be inside ~/.config/gateview/)</label><input id="apiKeyFile" placeholder="~/.config/gateview/opnsense-apikey.txt" /></div>
-    <div class="form-row"><label>Or API Key</label><input id="apiKey" placeholder="Leave blank if using key file" /></div>
-    <div class="form-row"><label>Or API Secret</label><input id="apiSecret" type="password" placeholder="Leave blank if using key file" /></div>
-    <div class="form-row">
-      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
-        <input type="checkbox" id="apiVerifyTls" checked style="width:auto;" /> Verify TLS certificate (uncheck for self-signed certs)
-      </label>
-    </div>
-    <div id="apiErr" style="color:var(--rose); font-size:12px; margin-bottom:8px;"></div>
-    <div style="display:flex; justify-content:flex-end; gap:8px;">
-      <button class="btn" onclick="closeModal('opnsenseModal')">Cancel</button>
-      <button class="btn btn-primary" onclick="connectOpnSense()">Sync Live Firewall</button>
-    </div>
-  </div>
-</div>
-
-<script src="/topology.js"></script>
-<script src="/world-110m.js"></script>
-<script src="/geoip.js"></script>
-<script>
-let BUNDLE = null;
-let MATRIX_FILTER = 'all';
-let COMPLIANCE_PROFILE = localStorage.getItem('gateview.compliance.profile') || 'standard';
-let FLEET_TARGETS = [];
-let FLEET_SORT = { col: 'client_name', dir: 1 };
-let PENDING_ACCEPT = null;
-
-function csrfHeaders(extra = {}) {
-  const token = document.querySelector('meta[name="gateview-csrf"]')?.getAttribute('content') || '';
-  return Object.assign({ 'X-Gateview-Token': token }, extra);
-}
-
-// Theme toggle (Dark default + Light mode, persisted in localStorage)
-function syncThemeButton() {
-  const btn = document.getElementById('btnThemeToggle');
-  if (!btn) return;
-  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
-  btn.textContent = isLight ? 'Dark' : 'Light';
-}
-function toggleTheme() {
-  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-  document.documentElement.setAttribute('data-theme', next);
-  try { localStorage.setItem('gateview-theme', next); } catch(e) {}
-  syncThemeButton();
-  if (typeof renderGeoMap === 'function') renderGeoMap();
-}
-function updateGeoDemoBanner() {
-  if (typeof renderGeoSourceState === 'function') renderGeoSourceState();
-}
-
-// Global keyboard shortcuts: Esc closes overlays, 1-6 switch tabs, '/' focuses current tab filter
-const TAB_KEYS = ['topo', 'matrix', 'sim', 'rules', 'msp', 'geo'];
-document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape') {
-    closePopover();
-    closeAliasNatDrawer();
-    ['uploadModal','opnsenseModal','acceptRiskModal','addTargetModal','alertModal','geoPushModal'].forEach(closeModal);
-    clearTopoFocus();
-    return;
-  }
-  const tag = (document.activeElement?.tagName || '').toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-  if (ev.key >= '1' && ev.key <= '6' && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
-    ev.preventDefault();
-    const target = TAB_KEYS[Number(ev.key) - 1];
-    switchTabByName(target);
-    if (target === 'geo') loadGeoTraffic();
-    return;
-  }
-  if (ev.key === '/') {
-    ev.preventDefault();
-    const activeTab = document.querySelector('.tab.active')?.dataset?.tab;
-    if (activeTab === 'geo') {
-      document.getElementById('geoLogSearch')?.focus();
-    } else {
-      switchTabByName('rules');
-      document.getElementById('ruleSearch')?.focus();
-    }
-  }
-});
-
-function zoneObj(id) {
-  if (!BUNDLE) return null;
-  return BUNDLE.snapshot.interfaces.find(i => i.id.toLowerCase() === id.toLowerCase());
-}
-function zoneFriendly(id, withCidr = false) {
-  if (id === 'any') return 'Internet / Any';
-  if (id === 'floating') return 'Floating';
-  const z = zoneObj(id);
-  if (!z) return id.toUpperCase();
-  if (withCidr && z.cidr) return `${z.name} (${z.id} • ${z.cidr})`;
-  return `${z.name} (${z.id})`;
-}
-function zoneShort(id) {
-  if (id === 'any') return 'Internet / Any';
-  const z = zoneObj(id);
-  return z ? z.name : id.toUpperCase();
-}
-function sampleIpForZone(id) {
-  if (id === 'any') return '1.1.1.1';
-  const z = zoneObj(id);
-  if (z && z.cidr) {
-    const base = z.cidr.split('/')[0].split('.');
-    if (base.length === 4) { base[3] = '50'; return base.join('.'); }
-  }
-  return id === 'wan' ? '10.0.0.25' : '192.168.1.50';
-}
-
-function findBackingRules(srcZone, dstZone, actionFilter = null) {
-  if (!BUNDLE) return [];
-  // Prefer server-computed backing_rule_ids from pf-core (handles floating precedence, CIDR containment, IPv6)
-  const cell = (BUNDLE.matrix?.cells || []).find(
-    c => c.src_zone.toLowerCase() === srcZone.toLowerCase() && c.dst_zone.toLowerCase() === dstZone.toLowerCase()
-  );
-  if (cell && Array.isArray(cell.backing_rule_ids)) {
-    const byId = new Map(BUNDLE.snapshot.rules.map(r => [r.id, r]));
-    return cell.backing_rule_ids
-      .map(id => byId.get(id))
-      .filter(r => r && (!actionFilter || r.action === actionFilter));
-  }
-  return BUNDLE.snapshot.rules.filter(r => {
-    if (!r.enabled || r.automatic) return false;
-    if (actionFilter && r.action !== actionFilter) return false;
-    const onSrc = r.interface === 'floating' || r.interface.toLowerCase().split(',').map(x => x.trim()).includes(srcZone.toLowerCase());
-    if (!onSrc) return false;
-    const dl = r.dst.toLowerCase();
-    if (dstZone === 'any') return dl === 'any' || dl === '*';
-    return dl === 'any' || dl === 'rfc1918' || dl === dstZone.toLowerCase() || dl === dstZone.toLowerCase() + 'ip';
-  });
-}
-
-function expandAliasValues(name, visited = new Set()) {
-  if (!BUNDLE) return [];
-  const key = Object.keys(BUNDLE.snapshot.aliases).find(k => k.toLowerCase() === name.toLowerCase());
-  if (!key || visited.has(key.toLowerCase())) return [];
-  visited.add(key.toLowerCase());
-  const a = BUNDLE.snapshot.aliases[key];
-  let out = [];
-  for (const v of a.values) {
-    const nested = expandAliasValues(v, visited);
-    if (nested.length) out.push(...nested);
-    else out.push(v);
-  }
-  return out;
-}
-
-function renderEndpointCell(val, negated = false) {
-  const pre = negated ? '!' : '';
-  if (BUNDLE && Object.keys(BUNDLE.snapshot.aliases).some(k => k.toLowerCase() === val.toLowerCase())) {
-    return `${pre}<span class="alias-pill" onclick="openAliasPopover('${escJs(val)}', event)">${escHtml(val)}</span>`;
-  }
-  const z = zoneObj(val);
-  if (z) return `${pre}<span title="${escHtml(z.cidr || z.device)}">${escHtml(z.name)}</span>`;
-  return `${pre}${escHtml(val)}`;
-}
-
-function openAliasPopover(name, ev) {
-  if (ev) ev.stopPropagation();
-  const key = Object.keys(BUNDLE.snapshot.aliases).find(k => k.toLowerCase() === name.toLowerCase());
-  if (!key) return;
-  const a = BUNDLE.snapshot.aliases[key];
-  const resolved = expandAliasValues(key);
-  const html = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-      <strong>${escHtml(a.name)} <span class="chip">${escHtml(a.alias_type)}</span></strong>
-      <button class="btn" style="padding:2px 7px; font-size:11px;" onclick="closePopover()">✕</button>
-    </div>
-    <div style="font-size:11.5px; color:var(--muted); margin-bottom:8px;">${escHtml(a.description || 'Firewall alias')}</div>
-    <div class="insp-sec">Direct Values</div>
-    <div style="margin-bottom:8px;">${a.values.map(v => `<span class="chip">${escHtml(v)}</span>`).join('')}</div>
-    ${resolved.join(',') !== a.values.join(',') ? `<div class="insp-sec">Expanded (Nested Resolved)</div><div>${resolved.map(v => `<span class="chip" style="color:var(--cyan);">${escHtml(v)}</span>`).join('')}</div>` : ''}
-  `;
-  showPopoverAt(html, ev.clientX, ev.clientY);
-}
-
-function showPopoverAt(html, x, y) {
-  const p = document.getElementById('globalPopover');
-  p.innerHTML = html;
-  p.classList.remove('hidden');
-  const px = Math.min(window.innerWidth - 340, Math.max(12, x + 12));
-  const py = Math.min(window.innerHeight - 300, Math.max(60, y + 12));
-  p.style.left = px + 'px';
-  p.style.top = py + 'px';
-}
-function closePopover() { document.getElementById('globalPopover').classList.add('hidden'); }
-document.addEventListener('click', (e) => {
-  const p = document.getElementById('globalPopover');
-  if (!p.classList.contains('hidden') && !p.contains(e.target) && !e.target.closest('.alias-pill') && !e.target.closest('.topo-node')) {
-    closePopover();
-  }
-});
-
-// Resizable splitters
-function startSplitDrag(ev, sideId) {
-  ev.preventDefault();
-  const side = document.getElementById(sideId);
-  if (!side || side.classList.contains('collapsed')) return;
-  const startX = ev.clientX;
-  const startW = side.getBoundingClientRect().width;
-  ev.target.classList.add('dragging');
-  const onMove = (m) => {
-    const nw = Math.max(240, Math.min(window.innerWidth * 0.55, startW + (startX - m.clientX)));
-    side.style.width = nw + 'px';
-  };
-  const onUp = () => {
-    ev.target.classList.remove('dragging');
-    window.removeEventListener('mousemove', onMove);
-    window.removeEventListener('mouseup', onUp);
-  };
-  window.addEventListener('mousemove', onMove);
-  window.addEventListener('mouseup', onUp);
-}
-function toggleSide(id) { document.getElementById(id).classList.toggle('collapsed'); }
-function toggleRulesTop() { document.getElementById('rulesTopStrip').classList.toggle('hidden'); }
-
-function setComplianceProfile(prof) {
-  COMPLIANCE_PROFILE = prof;
-  localStorage.setItem('gateview.compliance.profile', prof);
-  loadCurrent();
-}
-
-async function loadCurrent() {
-  const sel = document.getElementById('complianceProfileSelect');
-  if (sel) sel.value = COMPLIANCE_PROFILE;
-  const pdfBtn = document.getElementById('btnExportPdf');
-  if (pdfBtn) pdfBtn.href = `/api/export/report?profile=${encodeURIComponent(COMPLIANCE_PROFILE)}`;
-  const mdBtn = document.getElementById('btnExportMd');
-  if (mdBtn) mdBtn.href = `/api/export/markdown?profile=${encodeURIComponent(COMPLIANCE_PROFILE)}`;
-
-  const res = await fetch(`/api/snapshot?profile=${encodeURIComponent(COMPLIANCE_PROFILE)}`);
-  BUNDLE = await res.json();
-  renderAll();
-  loadSnapshots();
-  loadFleetTargets();
-}
-
-function renderAll() {
-  window.BUNDLE = BUNDLE;
-  syncThemeButton();
-  updateGeoDemoBanner();
-  const { snapshot: s, audit: a, matrix: m, graph: g } = BUNDLE;
-  document.getElementById('hdrMeta').textContent = `${s.hostname} · ${s.platform.toUpperCase()} · ${s.source}`;
-  const sampleTag = document.getElementById('sampleDataTag');
-  if (sampleTag) sampleTag.classList.toggle('hidden', !(s.source || '').startsWith('fixture:'));
-  const hdrSel = document.getElementById('hdrSnapSelect');
-  if (hdrSel && BUNDLE.snapshot_id) hdrSel.value = String(BUNDLE.snapshot_id);
-  const scoreEl = document.getElementById('kScore');
-  scoreEl.textContent = `${a.score}/100 (${a.findings.length})`;
-  scoreEl.style.color = a.score >= 85 ? 'var(--emerald)' : a.score >= 60 ? 'var(--amber)' : 'var(--rose)';
-  document.getElementById('kRules').textContent = `${a.enabled_rules}/${a.total_rules}`;
-  document.getElementById('kIfaces').textContent = s.interfaces.length;
-  document.getElementById('kAliases').textContent = `${Object.keys(s.aliases).length} / ${s.nat_rules.length}`;
-  const statesPill = document.getElementById('kStatesPill');
-  if (statesPill) {
-    if (s.active_states != null) {
-      document.getElementById('kStates').textContent = s.active_states.toLocaleString();
-      statesPill.classList.remove('hidden');
-    } else {
-      statesPill.classList.add('hidden');
-    }
-  }
-
-  // Friendly interface dropdowns
-  const ifaces = s.interfaces.length ? s.interfaces : [{ id: 'wan', name: 'WAN' }, { id: 'lan', name: 'LAN' }];
-  document.getElementById('simIface').innerHTML = ifaces.map(i => `<option value="${escHtml(i.id)}">${escHtml(zoneFriendly(i.id, true))}</option>`).join('');
-  document.getElementById('ruleIfaceFilter').innerHTML = `<option value="">All interfaces</option>` +
-    ifaces.map(i => `<option value="${escHtml(i.id)}">${escHtml(zoneFriendly(i.id))}</option>`).join('');
-
-  renderTopology(g);
-  renderMatrix(m);
-  renderSimPresets();
-  renderRulesSummary(s, a);
-  renderAudit(a);
-  renderRules();
-}
-
-function setMatrixFilter(f, btn) {
-  MATRIX_FILTER = f;
-  document.querySelectorAll('#matrixFilterGroup .pill').forEach(p => p.classList.remove('active'));
-  btn.classList.add('active');
-  if (BUNDLE) renderMatrix(BUNDLE.matrix);
-}
-
-function renderMatrix(m) {
-  const tbl = document.getElementById('matrixTable');
-  const compact = document.getElementById('matrixCompact')?.checked;
-  tbl.classList.toggle('compact', !!compact);
-
-  let head = `<tr><th class="row-hdr">SRC \\ DST</th>` + m.zones.map(z => {
-    const o = zoneObj(z);
-    return `<th><div>${escHtml(zoneShort(z))}</div><div style="font-size:9.5px; opacity:0.65;">${escHtml(o?.cidr || (z === 'any' ? '0.0.0.0/0' : z))}</div></th>`;
-  }).join('') + `</tr>`;
-
-  const srcZones = m.zones.filter(z => z !== 'any');
-  const rows = srcZones.map(sz => {
-    const so = zoneObj(sz);
-    let cols = `<th class="row-hdr"><div>${escHtml(zoneShort(sz))}</div><div style="font-size:9.5px; opacity:0.65;">${escHtml(so?.cidr || sz)}</div></th>`;
-    for (const dz of m.zones) {
-      if (sz === dz) {
-        cols += `<td class="cell-diag"><div style="font-size:10px; font-family:var(--mono);">Intra-VLAN</div></td>`;
-        continue;
-      }
-      const c = m.cells.find(x => x.src_zone === sz && x.dst_zone === dz);
-      if (!c) { cols += `<td class="cell-implicitdeny">-</td>`; continue; }
-      const isAllow = c.status === 'allowall' || c.status === 'allowpartial';
-      const dim = (MATRIX_FILTER === 'allow' && !isAllow) || (MATRIX_FILTER === 'block' && isAllow);
-      const cls = `cell-${escHtml(c.status)}`;
-      const label = c.status === 'allowall' ? 'ALLOW ALL' : c.status === 'allowpartial' ? 'PARTIAL' : c.status === 'blocked' ? 'BLOCKED' : 'DENY';
-      const chips = compact ? '' : `<div>${c.ports.slice(0, 3).map(p => `<span class="chip">${escHtml(p)}</span>`).join('')}</div>`;
-      cols += `<td class="${cls}" style="${dim ? 'opacity:0.16' : ''}" onclick="inspectMatrixCell('${escJs(sz)}','${escJs(dz)}', this)">
-        <div style="font-weight:700; font-family:var(--mono); font-size:11px;">${label}</div>
-        ${chips}
-        <div style="font-size:10px; opacity:0.8; margin-top:2px;">${c.pass_rules}P / ${c.block_rules}B</div>
-      </td>`;
-    }
-    return `<tr>${cols}</tr>`;
-  }).join('');
-  tbl.innerHTML = head + rows;
-}
-
-function inspectMatrixCell(srcZ, dstZ, tdEl) {
-  document.querySelectorAll('table.matrix td.selected-cell').forEach(x => x.classList.remove('selected-cell'));
-  if (tdEl) tdEl.classList.add('selected-cell');
-  const side = document.getElementById('matrixInspector');
-  side.classList.remove('collapsed');
-  const cell = BUNDLE.matrix.cells.find(c => c.src_zone === srcZ && c.dst_zone === dstZ);
-  const rules = findBackingRules(srcZ, dstZ);
-  const firstPort = cell?.ports?.[0]?.split('/')?.pop();
-  const portNum = firstPort && /^\d+$/.test(firstPort) ? parseInt(firstPort, 10) : 443;
-
-  side.innerHTML = `
-    <div class="insp-title"><span>${escHtml(zoneShort(srcZ))} → ${escHtml(zoneShort(dstZ))}</span></div>
-    <div style="font-size:11.5px; color:var(--muted); font-family:var(--mono);">${escHtml(zoneFriendly(srcZ))} → ${escHtml(zoneFriendly(dstZ))}</div>
-    <div style="display:flex; gap:6px; flex-wrap:wrap;">${(cell?.ports || []).map(p => `<span class="chip">${escHtml(p)}</span>`).join('') || '<span class="chip">Implicit Deny</span>'}</div>
-    <button class="btn btn-primary" style="justify-content:center;" onclick="prefillSimFromZones('${escJs(srcZ)}','${escJs(dstZ)}', ${portNum})">Test in Packet Simulator →</button>
-    <div>
-      <div class="insp-sec">Matching Rules (${rules.length})</div>
-      ${rules.map(r => `
-        <div class="flow-row" style="cursor:pointer" onclick="jumpToRule('${escJs(r.id)}')">
-          <div style="display:flex; justify-content:space-between; margin-bottom:3px;">
-            <span style="font-family:var(--mono); font-weight:600;">#${r.order} ${r.floating ? '(FLT)' : escHtml(zoneShort(r.interface))}</span>
-            <span class="badge b-${escHtml(r.action)}">${escHtml(r.action)}</span>
-          </div>
-          <div style="font-family:var(--mono); font-size:11px; color:var(--cyan);">${escHtml(r.src)} → ${escHtml(r.dst)}${r.dst_port ? ':' + escHtml(r.dst_port) : ''}</div>
-          <div style="font-size:11px; color:var(--muted); margin-top:2px;">${escHtml(r.description || '-')}</div>
-        </div>`).join('') || '<div style="font-size:12px; color:var(--muted);">No explicit rule matches (hits implicit default deny).</div>'}
-    </div>
-  `;
-}
-
-function renderSimPresets() {
-  const el = document.getElementById('simPresets');
-  const s = BUNDLE.snapshot;
-  const presets = [];
-  const hasIot = s.interfaces.find(i => i.name.toLowerCase().includes('iot'));
-  const hasSrv = s.interfaces.find(i => i.name.toLowerCase().includes('server'));
-  const hasMgmt = s.interfaces.find(i => i.name.toLowerCase().includes('mgmt'));
-  if (hasIot && hasSrv) {
-    presets.push({ label: 'IoT → Servers :443 (RFC1918 block)', iface: hasIot.id, src: sampleIpForZone(hasIot.id), dst: sampleIpForZone(hasSrv.id), proto: 'tcp', port: 443 });
-  }
-  if (hasIot && hasMgmt) {
-    presets.push({ label: 'IoT → Pi-hole DNS :53 (Floating pass)', iface: hasIot.id, src: sampleIpForZone(hasIot.id), dst: '10.0.10.2', proto: 'udp', port: 53 });
-  }
-  if (hasMgmt) {
-    presets.push({ label: 'LAN → MGMT SSH :22 (Shadowed test)', iface: 'lan', src: sampleIpForZone('lan'), dst: sampleIpForZone(hasMgmt.id), proto: 'tcp', port: 22 });
-  }
-  if (s.nat_rules.length) {
-    const n = s.nat_rules[0];
-    presets.push({ label: `WAN NAT :${n.dst_port || 443} (${n.description || 'Port Forward'})`, iface: n.interface, src: '8.8.8.8', dst: sampleIpForZone('wan'), proto: n.protocol || 'tcp', port: parseInt(n.dst_port || '443', 10) });
-  } else {
-    presets.push({ label: 'WAN → Firewall :443', iface: 'wan', src: '198.51.100.25', dst: sampleIpForZone('wan'), proto: 'tcp', port: 443 });
-    presets.push({ label: 'LAN → Internet :443', iface: 'lan', src: sampleIpForZone('lan'), dst: '1.1.1.1', proto: 'tcp', port: 443 });
-  }
-  el.innerHTML = presets.map((p, idx) => `<button class="btn" style="justify-content:flex-start; font-size:11.5px; text-align:left;" onclick="applySimPresetIdx(${idx})">▶ ${escHtml(p.label)}</button>`).join('');
-  window._SIM_PRESETS = presets;
-  // Auto-seed inputs and run first preset once so Packet Tester never opens blank
-  if (presets.length > 0 && !window._SIM_INITIALIZED) {
-    window._SIM_INITIALIZED = true;
-    applySimPreset(presets[0]);
-  }
-}
-
-function applySimPresetIdx(idx) {
-  const p = (window._SIM_PRESETS || [])[idx];
-  if (p) applySimPreset(p);
-}
-
-function applySimPreset(p) {
-  document.getElementById('simIface').value = p.iface;
-  document.getElementById('simSrc').value = p.src;
-  document.getElementById('simDst').value = p.dst;
-  document.getElementById('simProto').value = p.proto;
-  document.getElementById('simPort').value = p.port || '';
-  runSim();
-}
-
-function prefillSimFromZones(srcZ, dstZ, port) {
-  switchTabByName('sim');
-  if (zoneObj(srcZ)) document.getElementById('simIface').value = srcZ;
-  document.getElementById('simSrc').value = sampleIpForZone(srcZ);
-  document.getElementById('simDst').value = sampleIpForZone(dstZ);
-  document.getElementById('simProto').value = (port === 53) ? 'udp' : 'tcp';
-  document.getElementById('simPort').value = port || 443;
-  runSim();
-}
-
-function prefillSimFromRule(ruleId) {
-  const r = BUNDLE.snapshot.rules.find(x => x.id === ruleId);
-  if (!r) return;
-  const iface = r.interface.split(',')[0].trim();
-  const srcIp = /^\d+\./.test(r.src) ? r.src.split('/')[0] : sampleIpForZone(iface === 'floating' ? 'lan' : iface);
-  const dstExpanded = expandAliasValues(r.dst);
-  const dstIp = /^\d+\./.test(r.dst) ? r.dst.split('/')[0] : (dstExpanded[0] ? dstExpanded[0].split('/')[0] : sampleIpForZone(r.dst));
-  const portExp = r.dst_port ? expandAliasValues(r.dst_port) : [];
-  const port = r.dst_port && /^\d+$/.test(r.dst_port) ? parseInt(r.dst_port, 10) : (portExp[0] && /^\d+$/.test(portExp[0]) ? parseInt(portExp[0], 10) : 443);
-  switchTabByName('sim');
-  if (zoneObj(iface)) document.getElementById('simIface').value = iface;
-  document.getElementById('simSrc').value = srcIp;
-  document.getElementById('simDst').value = dstIp;
-  document.getElementById('simProto').value = (r.protocol === 'udp' || r.protocol === 'icmp') ? r.protocol : 'tcp';
-  document.getElementById('simPort').value = port;
-  runSim();
-}
-
-async function runSim() {
-  const payload = {
-    ingress_interface: document.getElementById('simIface').value,
-    src_ip: document.getElementById('simSrc').value.trim(),
-    dst_ip: document.getElementById('simDst').value.trim(),
-    protocol: document.getElementById('simProto').value,
-    dst_port: document.getElementById('simPort').value ? parseInt(document.getElementById('simPort').value, 10) : null,
-    src_port: null
-  };
-  const res = await fetch('/api/simulate', { method: 'POST', headers: csrfHeaders({'Content-Type':'application/json'}), body: JSON.stringify(payload) });
-  const out = document.getElementById('simOutput');
-  if (!res.ok) { out.innerHTML = `<div style="color:var(--rose)">${escHtml(await res.text())}</div>`; return; }
-  const d = await res.json();
-  LAST_SIM = { data: d, payload };
-  renderSimResult(d, payload);
-}
-
-function renderSimResult(d, payload) {
-  const out = document.getElementById('simOutput');
-  const isPass = d.decision === 'pass';
-  const matchedStep = d.trace.find(t => t.matched);
-  const hitFloat = matchedStep && matchedStep.floating;
-  const hitIface = matchedStep && !matchedStep.floating;
-  const hitNat = !!d.nat_match;
-
-  const stages = [
-    { lbl: zoneShort(payload.ingress_interface), sub: payload.src_ip, active: true, color: '#38bdf8' },
-    { lbl: 'NAT / RDR', sub: hitNat ? `→ ${d.nat_match.rewritten_dst}` : 'No rewrite', active: hitNat, color: '#a78bfa' },
-    { lbl: 'Floating Rules', sub: hitFloat ? `Matched #${matchedStep.order}` : 'Checked', active: hitFloat, color: isPass ? '#34d399' : '#fb7185' },
-    { lbl: 'Interface Rules', sub: hitIface ? `Matched #${matchedStep.order}` : (hitFloat ? 'Skipped (quick)' : 'No match'), active: hitIface, color: isPass ? '#34d399' : '#fb7185' },
-    { lbl: d.decision.toUpperCase(), sub: d.implicit_default ? 'Default deny' : `Rule #${matchedStep?.order || '-'}`, active: true, color: isPass ? '#34d399' : '#fb7185' },
-  ];
-  const pipeSvg = `<svg role="img" aria-label="Packet evaluation pipeline" viewBox="0 0 920 96" style="width:100%; height:96px; display:block;">
-    ${stages.map((st, i) => {
-      const x = 14 + i * 182;
-      const arrow = i < stages.length - 1 ? `<line x1="${x+154}" y1="48" x2="${x+182}" y2="48" stroke="${st.active ? st.color : '#334155'}" stroke-width="2" stroke-dasharray="4 3"/>` : '';
-      return `${arrow}<g transform="translate(${x},16)">
-        <rect width="154" height="64" rx="10" fill="${st.active ? 'rgba(20,30,48,0.96)' : 'rgba(12,17,28,0.6)'}" stroke="${st.active ? st.color : 'rgba(255,255,255,0.08)'}" stroke-width="${st.active ? 1.8 : 1}"/>
-        <text x="77" y="27" text-anchor="middle" fill="${st.active ? st.color : '#64748b'}" font-size="11.5" font-weight="700">${st.lbl}</text>
-        <text x="77" y="47" text-anchor="middle" fill="#cbd5e1" font-size="10" font-family="monospace">${st.sub}</text>
-      </g>`;
-    }).join('')}
-  </svg>`;
-
-  const trace = [...d.trace].sort((a, b) => {
-    const col = TRACE_SORT.col;
-    if (col === 'order') return (a.order - b.order) * TRACE_SORT.dir;
-    if (col === 'matched') return ((a.matched ? 1 : 0) - (b.matched ? 1 : 0)) * TRACE_SORT.dir;
-    return String(a[col] ?? '').localeCompare(String(b[col] ?? '')) * TRACE_SORT.dir;
-  });
-
-  const rows = trace.map(t => `<tr style="cursor:pointer; ${t.matched ? 'background:rgba(56,189,248,0.12)' : ''}" onclick="jumpToRule('${escJs(t.rule_id)}')" title="Click to inspect rule in Rules & Audit">
-    <td>#${t.order}</td><td>${t.floating ? 'FLT (' + escHtml(t.interface) + ')' : escHtml(zoneShort(t.interface))}</td>
-    <td><span class="badge b-${escHtml(t.action)}">${escHtml(t.action)}</span></td>
-    <td>${t.matched ? '<strong style="color:var(--cyan)">MATCH</strong>' : 'skip'}</td>
-    <td style="font-family:var(--sans); color:var(--muted);">${escHtml(t.reason)} — ${escHtml(t.description)}</td>
-  </tr>`).join('');
-
-  out.innerHTML = `
-    <div class="verdict ${isPass ? 'pass' : 'block'}">
-      <div><div style="font-size:10.5px; color:var(--muted); text-transform:uppercase;">Packet Decision</div><div style="font-size:20px; font-weight:800; font-family:var(--mono);">${escHtml(d.decision.toUpperCase())}</div></div>
-      <div style="text-align:right; font-size:13px;">${escHtml(d.matched_description)}</div>
-    </div>
-    <div class="pipe-box">${pipeSvg}</div>
-    <div style="overflow-x:auto;"><table class="data"><thead><tr>
-      <th class="sortable" data-tsort="order" onclick="toggleTraceSort('order')">Order<span class="sort-ind"></span></th>
-      <th class="sortable" data-tsort="interface" onclick="toggleTraceSort('interface')">Interface<span class="sort-ind"></span></th>
-      <th class="sortable" data-tsort="action" onclick="toggleTraceSort('action')">Action<span class="sort-ind"></span></th>
-      <th class="sortable" data-tsort="matched" onclick="toggleTraceSort('matched')">Result<span class="sort-ind"></span></th>
-      <th>Evaluation Trace (click row to inspect rule)</th>
-    </tr></thead><tbody>${rows}</tbody></table></div>
-  `;
-  updateSortHeaders('data-tsort', TRACE_SORT);
-}
-
-function renderRulesSummary(s, a) {
-  const userRules = s.rules.filter(r => !r.automatic);
-  const passN = userRules.filter(r => r.enabled && r.action === 'pass').length;
-  const blockN = userRules.filter(r => r.enabled && r.action !== 'pass').length;
-  const disN = userRules.filter(r => !r.enabled).length;
-  const tot = Math.max(1, userRules.length);
-
-  const byZone = {};
-  userRules.forEach(r => {
-    const k = r.floating ? 'Floating' : zoneShort(r.interface);
-    byZone[k] = (byZone[k] || 0) + 1;
-  });
-  const maxZ = Math.max(1, ...Object.values(byZone));
-  const zoneBars = Object.entries(byZone).sort((x, y) => y[1] - x[1]).slice(0, 8).map(([k, v]) => `
-    <div style="display:flex; align-items:center; gap:6px; font-size:11px; font-family:var(--mono);">
-      <span style="min-width:84px; color:var(--muted); text-align:right;">${k}</span>
-      <div style="flex:1; height:6px; background:rgba(255,255,255,0.06); border-radius:4px; overflow:hidden;"><div style="width:${Math.round((v/maxZ)*100)}%; height:100%; background:var(--cyan);"></div></div>
-      <span style="min-width:18px;">${v}</span>
-    </div>`).join('');
-
-  document.getElementById('rulesSummaryCharts').innerHTML = `
-    <div style="display:grid; grid-template-columns: 1fr 1.4fr; gap:16px; align-items:center;">
-      <div>
-        <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:5px;">
-          <span style="color:var(--emerald)">Pass: ${passN}</span>
-          <span style="color:var(--rose)">Block: ${blockN}</span>
-          <span style="color:var(--muted)">Disabled: ${disN}</span>
-        </div>
-        <div class="dist-bar">
-          <div style="width:${(passN/tot)*100}%; background:var(--emerald);"></div>
-          <div style="width:${(blockN/tot)*100}%; background:var(--rose);"></div>
-          <div style="width:${(disN/tot)*100}%; background:#475569;"></div>
-        </div>
+    <div class="form-row"><label for="alUrl">Webhook URL</label><input id="alUrl" placeholder="https://ntfy.sh/your-topic or Slack webhook URL" spellcheck="false" autocomplete="off" /></div>
+    <div class="form-row"><label for="alDrift" class="check-label"><input type="checkbox" id="alDrift" /> Alert on firewall config drift</label></div>
+    <div class="form-row"><label for="alHigh" class="check-label"><input type="checkbox" id="alHigh" /> Alert on Critical or High audit findings</label></div>
+    <div id="alMsg" class="form-msg" role="status"></div>
+    <div class="dialog-foot dialog-foot-split">
+      <button type="button" class="btn btn-sm" id="btnResetAlerts" data-action="reset-alerts">Reset to defaults</button>
+      <div class="subbar-group">
+        <button type="button" class="btn" id="btnTestAlert" data-action="test-alert">Send Test</button>
+        <button type="button" class="btn" data-close-dialog="alertDialog">Close</button>
+        <button type="submit" class="btn btn-primary" id="btnSaveAlert">Save Settings</button>
       </div>
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:4px 14px;">${zoneBars}</div>
-    </div>`;
-}
+    </div>
+  </form>
+</dialog>
 
-function renderAudit(a) {
-  const box = document.getElementById('auditBox');
-  if (!a.findings.length) {
-    box.innerHTML = `<div style="padding:8px 12px; border-radius:8px; background:rgba(52,211,153,0.1); border:1px solid rgba(52,211,153,0.3); color:var(--emerald); font-size:12px;">No rule hygiene or compliance issues detected under <b>${escHtml(a.profile)}</b>.</div>`;
-    return;
-  }
-  box.innerHTML = `<div class="insp-sec">Audit Findings (${a.findings.length} total • ${a.accepted_count || 0} accepted • profile: ${escHtml(a.profile)}) — click finding to locate rule</div><div style="display:grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap:6px;">` +
-    a.findings.map(f => {
-      const accStyle = f.accepted ? 'opacity:0.55; border-style:dashed;' : '';
-      const actionBtn = f.accepted
-        ? `<button class="btn" style="padding:2px 7px; font-size:10px; color:var(--amber);" onclick="event.stopPropagation(); revokeAcceptance(${f.acceptance_id})">Revoke</button>`
-        : `<button class="btn" style="padding:2px 7px; font-size:10px;" onclick="event.stopPropagation(); openAcceptRiskModal('${escJs(f.rule_id)}','${escJs(f.code)}','${escJs(f.title)}')">Accept Risk</button>`;
-      const accLine = f.accepted
-        ? `<div style="font-size:10.5px; color:var(--cyan); margin-top:3px;">ACCEPTED: ${escHtml(f.acceptance_reason || '')}${f.acceptance_expires ? ' (exp ' + escHtml(f.acceptance_expires) + ')' : ''}</div>`
-        : '';
-      return `<div class="flow-row" style="cursor:pointer; margin:0; display:flex; gap:8px; align-items:flex-start; justify-content:space-between; ${accStyle}" onclick="jumpToRule('${escJs(f.rule_id)}', '${escJs(f.shadowed_by || '')}')">
-        <div style="display:flex; gap:8px; align-items:flex-start;">
-          <span class="badge b-${escHtml(f.severity)}">${f.accepted ? 'ACCEPTED' : escHtml(f.severity)}</span>
-          <div>
-            <div style="font-size:12px; font-weight:600;">${escHtml(f.title)} <span style="color:var(--muted); font-family:var(--mono); font-size:10.5px;">[${escHtml(zoneShort(f.interface))}]</span></div>
-            <div style="font-size:11.5px; color:var(--muted);">${escHtml(f.detail)}</div>
-            ${accLine}
-          </div>
-        </div>
-        <div style="flex-shrink:0;">${actionBtn}</div>
-      </div>`;
-    }).join('') + `</div>`;
-}
-
-function openAcceptRiskModal(ruleId, code, title) {
-  PENDING_ACCEPT = { ruleId, code };
-  document.getElementById('acceptRiskMeta').textContent = `${code} on rule ${ruleId} — ${title}`;
-  document.getElementById('accReason').value = '';
-  document.getElementById('accErr').textContent = '';
-  openModal('acceptRiskModal');
-}
-
-async function submitAcceptRisk() {
-  if (!PENDING_ACCEPT) return;
-  const reason = document.getElementById('accReason').value.trim();
-  if (!reason) { document.getElementById('accErr').textContent = 'Please enter a justification reason.'; return; }
-  const res = await fetch('/api/acceptances', {
-    method: 'POST',
-    headers: csrfHeaders({'Content-Type':'application/json'}),
-    body: JSON.stringify({
-      hostname: BUNDLE?.snapshot?.hostname || '',
-      rule_id: PENDING_ACCEPT.ruleId,
-      finding_code: PENDING_ACCEPT.code,
-      reason,
-      accepted_by: document.getElementById('accBy').value.trim() || 'admin',
-      expires_at: document.getElementById('accExpires').value.trim() || null
-    })
-  });
-  if (!res.ok) { document.getElementById('accErr').textContent = await res.text(); return; }
-  closeModal('acceptRiskModal');
-  loadCurrent();
-}
-
-async function revokeAcceptance(id) {
-  const res = await fetch(`/api/acceptances/${id}`, { method: 'DELETE', headers: csrfHeaders() });
-  if (res.ok) loadCurrent();
-}
-
-let RULE_SORT = { col: 'order', dir: 1 };
-let SNAP_SORT = { col: 'id', dir: -1 };
-let TRACE_SORT = { col: 'order', dir: 1 };
-let SNAP_LIST = [];
-let LAST_SIM = null;
-let WHATIF_ACTIVE = false;
-let WHATIF_RULES = null;
-let WHATIF_DELTA = null;
-let PRUNE_ONLY = false;
-
-function toggleWhatIfMode() {
-  WHATIF_ACTIVE = !WHATIF_ACTIVE;
-  const btn = document.getElementById('btnWhatIf');
-  const ban = document.getElementById('whatIfBanner');
-  if (WHATIF_ACTIVE) {
-    WHATIF_RULES = JSON.parse(JSON.stringify(BUNDLE.snapshot.rules));
-    WHATIF_DELTA = null;
-    btn.classList.add('btn-primary');
-    ban.classList.remove('hidden');
-    renderWhatIfBanner();
-  } else {
-    WHATIF_RULES = null;
-    WHATIF_DELTA = null;
-    btn.classList.remove('btn-primary');
-    ban.classList.add('hidden');
-  }
-  renderRules();
-}
-
-function resetWhatIf() {
-  if (!WHATIF_ACTIVE) return;
-  WHATIF_RULES = JSON.parse(JSON.stringify(BUNDLE.snapshot.rules));
-  WHATIF_DELTA = null;
-  renderWhatIfBanner();
-  renderRules();
-}
-
-async function whatIfToggleRule(ruleId) {
-  if (!WHATIF_RULES) return;
-  const r = WHATIF_RULES.find(x => x.id === ruleId);
-  if (!r) return;
-  r.enabled = !r.enabled;
-  await evalWhatIf();
-}
-
-async function whatIfMoveRule(ruleId, dir) {
-  if (!WHATIF_RULES) return;
-  const idx = WHATIF_RULES.findIndex(x => x.id === ruleId);
-  const tgt = idx + dir;
-  if (idx < 0 || tgt < 0 || tgt >= WHATIF_RULES.length) return;
-  const tmp = WHATIF_RULES[idx];
-  WHATIF_RULES[idx] = WHATIF_RULES[tgt];
-  WHATIF_RULES[tgt] = tmp;
-  WHATIF_RULES.forEach((r, i) => { r.order = i + 1; });
-  await evalWhatIf();
-}
-
-async function whatIfDeleteRule(ruleId) {
-  if (!WHATIF_RULES) return;
-  WHATIF_RULES = WHATIF_RULES.filter(x => x.id !== ruleId);
-  WHATIF_RULES.forEach((r, i) => { r.order = i + 1; });
-  await evalWhatIf();
-}
-
-async function exportPatchedXml() {
-  if (!WHATIF_RULES) return;
-  const res = await fetch('/api/xml/export', {
-    method: 'POST',
-    headers: csrfHeaders({'Content-Type':'application/json'}),
-    body: JSON.stringify({ rules: WHATIF_RULES }),
-  });
-  if (!res.ok) {
-    const err = await res.text();
-    alert('XML export failed: ' + err);
-    return;
-  }
-  const data = await res.json();
-  if (data.warnings && data.warnings.length > 0) {
-    const proceed = confirm('Safety warnings detected:\n\n' + data.warnings.join('\n') + '\n\nDownload patched config.xml anyway?');
-    if (!proceed) return;
-  }
-  const blob = new Blob([data.xml], { type: 'application/xml' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = data.filename || 'config-gateview-patched.xml';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(a.href);
-}
-
-async function evalWhatIf() {
-  const res = await fetch('/api/whatif', {
-    method: 'POST',
-    headers: csrfHeaders({'Content-Type':'application/json'}),
-    body: JSON.stringify({ profile: COMPLIANCE_PROFILE, rules: WHATIF_RULES }),
-  });
-  if (res.ok) WHATIF_DELTA = await res.json();
-  renderWhatIfBanner();
-  renderRules();
-}
-
-function renderWhatIfBanner() {
-  const ban = document.getElementById('whatIfBanner');
-  const exportBtn = BUNDLE && BUNDLE.has_raw_xml
-    ? `<button class="btn btn-primary" onclick="exportPatchedXml()" title="Download validated patched config.xml for OPNsense/pfSense restore">Export Patched config.xml</button>`
-    : `<button class="btn" disabled title="Upload a config.xml backup to enable XML write-back export">Export XML (Upload config.xml first)</button>`;
-  if (!WHATIF_DELTA) {
-    ban.innerHTML = `<div style="font-size:12.5px;"><strong style="color:var(--violet);">WHAT-IF SANDBOX ACTIVE</strong> — Toggle, reorder, or prune rules below to preview Score, Audit, and Matrix impact before exporting a patched config.xml.</div>
-      <div style="display:flex; gap:6px; align-items:center;">${exportBtn}<button class="btn" onclick="resetWhatIf()">Reset Sandbox</button></div>`;
-    return;
-  }
-  const d = WHATIF_DELTA;
-  const diff = d.score_after - d.score_before;
-  const diffCol = diff > 0 ? 'var(--emerald)' : diff < 0 ? 'var(--rose)' : 'var(--muted)';
-  const matTxt = d.matrix_deltas.length
-    ? d.matrix_deltas.slice(0, 3).map(m => `${zoneShort(m.src_zone)}→${zoneShort(m.dst_zone)}: ${m.before}→${m.after}`).join(' • ')
-    : 'No matrix cells flipped';
-  ban.innerHTML = `<div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap; font-size:12.5px; font-family:var(--mono);">
-    <strong style="color:var(--violet);">WHAT-IF DELTA</strong>
-    <span>Score: <b>${d.score_before}</b> → <b style="color:${diffCol}">${d.score_after} (${diff >= 0 ? '+' : ''}${diff})</b></span>
-    <span style="color:var(--emerald);">Resolved: ${d.findings_resolved.length}</span>
-    <span style="color:var(--rose);">New findings: ${d.findings_added.length}</span>
-    <span style="color:var(--cyan);">Matrix: ${escHtml(matTxt)}</span>
+<!-- Native Dialog: XML Export Safety Warning -->
+<dialog id="xmlWarnDialog" class="app-dialog" aria-labelledby="xmlWarnTitle">
+  <div class="dialog-panel">
+    <div class="dialog-hdr">
+      <h2 id="xmlWarnTitle">Safety Warnings Detected</h2>
+      <button type="button" class="btn btn-icon-sm" data-close-dialog="xmlWarnDialog" aria-label="Close dialog">×</button>
+    </div>
+    <p class="text-secondary" style="margin:0; font-size:12px;">Review these warnings before downloading the patched <code>config.xml</code>:</p>
+    <ul id="xmlWarnList" style="margin:0; padding-left:18px; color:var(--warn); font-size:12px; display:flex; flex-direction:column; gap:4px;"></ul>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="xmlWarnDialog">Cancel</button>
+      <button type="button" class="btn btn-primary" id="btnConfirmXmlDownload">Download Anyway</button>
+    </div>
   </div>
-  <div style="display:flex; gap:6px; align-items:center;">${exportBtn}<button class="btn" onclick="resetWhatIf()">Reset Sandbox</button></div>`;
-}
+</dialog>
 
-function togglePruneMode() {
-  PRUNE_ONLY = !PRUNE_ONLY;
-  document.getElementById('btnPrune').classList.toggle('btn-primary', PRUNE_ONLY);
-  const ban = document.getElementById('pruneBanner');
-  ban.classList.toggle('hidden', !PRUNE_ONLY);
-  if (PRUNE_ONLY) {
-    const pruneIds = getPruneRuleIds();
-    ban.innerHTML = `<span><strong style="color:var(--amber);">Safe-to-Prune Assistant:</strong> Showing <b>${pruneIds.size}</b> shadowed, duplicate, disabled, or zero-hit rules.</span>
-      <button class="btn" onclick="copyPruneChecklist()">Copy Cleanup Checklist</button>`;
-  }
-  renderRules();
-}
+<div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+<div id="srAnnounce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
-function getPruneRuleIds() {
-  const codes = new Set(['SHADOWED_RULE', 'DUPLICATE_RULE', 'DISABLED_RULE', 'ZERO_HIT_RULE']);
-  return new Set((BUNDLE?.audit?.findings || []).filter(f => codes.has(f.code)).map(f => f.rule_id));
-}
-
-function copyPruneChecklist() {
-  const ids = getPruneRuleIds();
-  const lines = BUNDLE.snapshot.rules
-    .filter(r => ids.has(r.id))
-    .map(r => `- [ ] Rule #${r.order} [${r.interface}] ${r.action.toUpperCase()} ${r.src} -> ${r.dst}${r.dst_port ? ':' + r.dst_port : ''} (${r.description || 'no descr'})`);
-  navigator.clipboard?.writeText(`# Gateview Safe-to-Prune Checklist (${BUNDLE.snapshot.hostname})\n` + lines.join('\n'));
-}
-
-function toggleRuleSort(col) {
-  if (RULE_SORT.col === col) RULE_SORT.dir *= -1;
-  else { RULE_SORT.col = col; RULE_SORT.dir = 1; }
-  renderRules();
-}
-function toggleSnapSort(col) {
-  if (SNAP_SORT.col === col) SNAP_SORT.dir *= -1;
-  else { SNAP_SORT.col = col; SNAP_SORT.dir = 1; }
-  renderSnapshotsTable();
-}
-function toggleTraceSort(col) {
-  if (TRACE_SORT.col === col) TRACE_SORT.dir *= -1;
-  else { TRACE_SORT.col = col; TRACE_SORT.dir = 1; }
-  if (LAST_SIM) renderSimResult(LAST_SIM.data, LAST_SIM.payload);
-}
-
-function updateSortHeaders(attr, state) {
-  document.querySelectorAll(`th[${attr}]`).forEach(th => {
-    const active = th.getAttribute(attr) === state.col;
-    th.classList.toggle('sort-active', active);
-    const ind = th.querySelector('.sort-ind');
-    if (ind) ind.textContent = active ? (state.dir === 1 ? '▲' : '▼') : '';
-  });
-}
-
-function renderRules() {
-  const q = document.getElementById('ruleSearch').value.toLowerCase();
-  const ifaceF = document.getElementById('ruleIfaceFilter').value.toLowerCase();
-  const showAuto = document.getElementById('showAuto').checked;
-  const sourceRules = (WHATIF_ACTIVE && WHATIF_RULES) ? WHATIF_RULES : BUNDLE.snapshot.rules;
-  const pruneIds = PRUNE_ONLY ? getPruneRuleIds() : null;
-  const rules = sourceRules.filter(r => {
-    if (!showAuto && r.automatic) return false;
-    if (pruneIds && !pruneIds.has(r.id)) return false;
-    if (ifaceF && !r.interface.toLowerCase().split(',').map(x => x.trim()).includes(ifaceF)) return false;
-    if (q) {
-      const hay = `${r.interface} ${r.src} ${r.dst} ${r.dst_port||''} ${r.protocol} ${r.description}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-  const valOf = (r, col) => {
-    if (col === 'order') return r.order;
-    if (col === 'hits') return r.stats ? r.stats.packets : -1;
-    if (col === 'interface') return r.floating ? 'floating' : zoneShort(r.interface).toLowerCase();
-    if (col === 'dst_port') return r.dst_port || '';
-    return String(r[col] ?? '').toLowerCase();
-  };
-  rules.sort((a, b) => {
-    const va = valOf(a, RULE_SORT.col), vb = valOf(b, RULE_SORT.col);
-    if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * RULE_SORT.dir;
-    return String(va).localeCompare(String(vb), undefined, { numeric: true }) * RULE_SORT.dir;
-  });
-  updateSortHeaders('data-sort', RULE_SORT);
-  const maxPkts = Math.max(1, ...rules.map(r => (r.stats ? r.stats.packets : 0)));
-  document.getElementById('rulesTbody').innerHTML = rules.map(r => {
-    const pkts = r.stats ? r.stats.packets : null;
-    const pct = pkts != null ? Math.min(100, Math.round((pkts / maxPkts) * 100)) : 0;
-    const hitHtml = pkts != null ? `<span class="bar-bg"><span class="bar-fill" style="width:${pct}%"></span></span>${pkts}` : '-';
-    const ifLabel = r.floating ? r.interface.split(',').map(x => zoneShort(x.trim())).join(', ') : zoneShort(r.interface);
-    const portCell = r.dst_port ? renderEndpointCell(r.dst_port, false) : 'any';
-    const whatIfCtrls = WHATIF_ACTIVE
-      ? `<input type="checkbox" ${r.enabled ? 'checked' : ''} onchange="whatIfToggleRule('${escJs(r.id)}')" title="Toggle rule in What-If Sandbox" style="margin-right:4px;"/>
-         <button class="btn" style="padding:0 4px; font-size:10px;" onclick="whatIfMoveRule('${escJs(r.id)}', -1)">↑</button>
-         <button class="btn" style="padding:0 4px; font-size:10px;" onclick="whatIfMoveRule('${escJs(r.id)}', 1)">↓</button>
-         <button class="btn" style="padding:0 4px; font-size:10px; color:var(--rose); margin-right:4px;" onclick="whatIfDeleteRule('${escJs(r.id)}')" title="Prune rule from sandbox">×</button>`
-      : '';
-    return `<tr id="rule-row-${escHtml(r.id)}" style="${r.enabled ? '' : 'opacity:0.45'}">
-      <td>${whatIfCtrls}${r.order}${r.floating ? ' <span class="chip">FLT</span>' : ''}${r.automatic ? ' <span class="chip">AUTO</span>' : ''}</td>
-      <td><span class="badge b-${escHtml(r.action)}">${escHtml(r.action)}</span></td>
-      <td>${escHtml(ifLabel)}</td>
-      <td>${escHtml(r.protocol)}</td>
-      <td>${renderEndpointCell(r.src, r.src_not)}</td>
-      <td>${renderEndpointCell(r.dst, r.dst_not)}</td>
-      <td>${portCell}</td>
-      <td>${hitHtml}</td>
-      <td style="font-family:var(--sans); color:var(--muted);">${escHtml(r.description || '-')}</td>
-      <td><button class="btn" style="padding:2px 7px; font-size:10.5px;" onclick="prefillSimFromRule('${escJs(r.id)}')">Test</button></td>
-    </tr>`;
-  }).join('');
-}
-
-function jumpToRule(ruleId, shadowId = '') {
-  switchTabByName('rules');
-  document.getElementById('ruleSearch').value = '';
-  document.getElementById('ruleIfaceFilter').value = '';
-  renderRules();
-  document.querySelectorAll('tr.hl-rule, tr.hl-shadow').forEach(el => el.classList.remove('hl-rule', 'hl-shadow'));
-  const target = document.getElementById(`rule-row-${ruleId}`);
-  if (target) {
-    target.classList.add('hl-rule');
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }
-  if (shadowId) {
-    const sh = document.getElementById(`rule-row-${shadowId}`);
-    if (sh) sh.classList.add('hl-shadow');
-  }
-}
-
-function jumpToAudit() {
-  switchTabByName('rules');
-  document.getElementById('rulesTopStrip').classList.remove('hidden');
-}
-
-function filterByNode(id) {
-  if (id === 'any') return;
-  document.getElementById('ruleIfaceFilter').value = id;
-  switchTabByName('rules');
-  renderRules();
-}
-
-function openAliasNatDrawer() {
-  const s = BUNDLE.snapshot;
-  const aliases = Object.values(s.aliases);
-  const aliasHtml = aliases.map(a => {
-    const exp = expandAliasValues(a.name);
-    return `<div class="flow-row">
-      <div style="display:flex; justify-content:space-between; margin-bottom:4px;"><strong>${escHtml(a.name)}</strong><span class="chip">${escHtml(a.alias_type)}</span></div>
-      <div style="font-size:11px; color:var(--muted); margin-bottom:5px;">${escHtml(a.description || '-')}</div>
-      <div>${a.values.map(v => `<span class="chip">${escHtml(v)}</span>`).join('')}</div>
-      ${exp.join(',') !== a.values.join(',') ? `<div style="margin-top:5px; font-size:10.5px; color:var(--cyan);">Expanded: ${escHtml(exp.join(', '))}</div>` : ''}
-    </div>`;
-  }).join('') || '<div style="font-size:12px; color:var(--muted);">No aliases defined.</div>';
-
-  const natHtml = s.nat_rules.map(n => `<div class="flow-row">
-    <div style="display:flex; justify-content:space-between; margin-bottom:4px;">
-      <strong style="font-family:var(--mono);">${escHtml(zoneShort(n.interface))}:${escHtml(n.dst_port || '*')} → ${escHtml(n.target)}:${escHtml(n.local_port || '*')}</strong>
-      <span class="chip">${escHtml(n.protocol)}</span>
-    </div>
-    <div style="font-size:11.5px; color:var(--muted);">${escHtml(n.description || 'Port forward')}</div>
-  </div>`).join('') || '<div style="font-size:12px; color:var(--muted);">No NAT port-forward rules.</div>';
-
-  const natSwimlaneSvg = s.nat_rules.length ? (() => {
-    const rowH = 66, H = 36 + s.nat_rules.length * rowH;
-    const rowsSvg = s.nat_rules.map((n, idx) => {
-      const y = 32 + idx * rowH;
-      const hasFilter = s.rules.some(r => r.enabled && r.action === 'pass' && r.interface.toLowerCase() === n.interface.toLowerCase() && (r.dst_port === n.dst_port || r.dst_port === n.local_port || !r.dst_port));
-      const fCol = hasFilter ? '#34d399' : '#fb7185';
-      const fTxt = hasFilter ? 'FILTER PASS' : 'NO FILTER';
-      return `<g transform="translate(0,${y})">
-        <line x1="88" y1="22" x2="585" y2="22" stroke="${fCol}" stroke-opacity="0.5" stroke-width="1.6" stroke-dasharray="4 3"/>
-        <rect x="8" y="4" width="82" height="36" rx="7" fill="#131c2e" stroke="#a78bfa" stroke-width="1"/>
-        <text x="49" y="25" text-anchor="middle" fill="#e6edf7" font-size="10" font-family="monospace">Internet</text>
-        <rect x="118" y="4" width="114" height="36" rx="7" fill="#131c2e" stroke="#fbbf24" stroke-width="1"/>
-        <text x="175" y="19" text-anchor="middle" fill="#fbbf24" font-size="10" font-weight="700" font-family="monospace">${escHtml(zoneShort(n.interface))}:${escHtml(n.dst_port || '*')}</text>
-        <text x="175" y="33" text-anchor="middle" fill="#8b9bb4" font-size="9" font-family="monospace">${escHtml(n.protocol.toUpperCase())}</text>
-        <rect x="260" y="4" width="108" height="36" rx="7" fill="#131c2e" stroke="#38bdf8" stroke-width="1"/>
-        <text x="314" y="19" text-anchor="middle" fill="#38bdf8" font-size="9.5" font-weight="700">NAT RDR</text>
-        <text x="314" y="33" text-anchor="middle" fill="#8b9bb4" font-size="9" font-family="monospace">→ :${escHtml(n.local_port || n.dst_port || '*')}</text>
-        <rect x="396" y="4" width="96" height="36" rx="7" fill="#131c2e" stroke="${fCol}" stroke-width="1.2"/>
-        <text x="444" y="25" text-anchor="middle" fill="${fCol}" font-size="9.5" font-weight="700" font-family="monospace">${fTxt}</text>
-        <rect x="518" y="4" width="136" height="36" rx="7" fill="#131c2e" stroke="#34d399" stroke-width="1"/>
-        <text x="586" y="19" text-anchor="middle" fill="#e6edf7" font-size="10" font-weight="700" font-family="monospace">${escHtml(n.target)}</text>
-        <text x="586" y="33" text-anchor="middle" fill="#8b9bb4" font-size="8.8">${escHtml((n.description || '').slice(0, 22))}</text>
-      </g>`;
-    }).join('');
-    return `<div style="background:#080c14; border:1px solid var(--border); border-radius:10px; padding:8px; margin-bottom:10px; overflow-x:auto;">
-      <svg role="img" aria-label="NAT rewrite flow diagram" viewBox="0 0 662 ${H}" style="width:100%; height:${H}px; display:block;">
-        <text x="49" y="18" text-anchor="middle" fill="#64748b" font-size="9" font-weight="700">INGRESS</text>
-        <text x="175" y="18" text-anchor="middle" fill="#64748b" font-size="9" font-weight="700">WAN VIP</text>
-        <text x="314" y="18" text-anchor="middle" fill="#64748b" font-size="9" font-weight="700">REWRITE</text>
-        <text x="444" y="18" text-anchor="middle" fill="#64748b" font-size="9" font-weight="700">PF FILTER</text>
-        <text x="586" y="18" text-anchor="middle" fill="#64748b" font-size="9" font-weight="700">INTERNAL TARGET</text>
-        ${rowsSvg}
-      </svg>
-    </div>`;
-  })() : '';
-
-  document.getElementById('aliasNatContent').innerHTML = `
-    <div><div class="insp-sec">NAT &amp; Port-Forward Swimlane (${s.nat_rules.length})</div>${natSwimlaneSvg}${natHtml}</div>
-    <div><div class="insp-sec">Aliases (${aliases.length})</div>${aliasHtml}</div>`;
-  document.getElementById('aliasNatDrawer').classList.remove('hidden');
-}
-function closeAliasNatDrawer() { document.getElementById('aliasNatDrawer').classList.add('hidden'); }
-
-async function loadSnapshots() {
-  const res = await fetch('/api/snapshots');
-  SNAP_LIST = await res.json();
-  renderSnapshotsTable();
-  const opts = SNAP_LIST.map(s => `<option value="${s.id}">#${s.id} ${escHtml(s.hostname)} (${s.rule_count} rules)</option>`).join('');
-  document.getElementById('diffA').innerHTML = opts;
-  document.getElementById('diffB').innerHTML = opts;
-  const hdrSel = document.getElementById('hdrSnapSelect');
-  if (hdrSel) {
-    hdrSel.innerHTML = opts;
-    if (BUNDLE?.snapshot_id) hdrSel.value = String(BUNDLE.snapshot_id);
-  }
-  if (SNAP_LIST.length > 1) {
-    document.getElementById('diffA').value = SNAP_LIST[1].id;
-    document.getElementById('diffB').value = SNAP_LIST[0].id;
-    runDiff();
-  }
-}
-
-function renderSnapshotsTable() {
-  const sorted = [...SNAP_LIST].sort((a, b) => {
-    const col = SNAP_SORT.col;
-    const va = a[col], vb = b[col];
-    if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * SNAP_SORT.dir;
-    return String(va ?? '').localeCompare(String(vb ?? ''), undefined, { numeric: true }) * SNAP_SORT.dir;
-  });
-  updateSortHeaders('data-ssort', SNAP_SORT);
-  document.getElementById('snapTbody').innerHTML = sorted.map(s => `<tr>
-    <td>#${s.id}</td><td>${escHtml(s.client_name || '-')}</td><td>${escHtml(s.hostname)}</td><td>${escHtml(s.platform)}</td><td>${escHtml(s.source)}</td>
-    <td>${s.rule_count}</td><td>${escHtml(s.captured_at.slice(0,19).replace('T',' '))}</td>
-    <td style="display:flex; gap:4px;"><button class="btn" onclick="selectSnap(${s.id})">Load</button><button class="btn" style="color:var(--rose);" onclick="deleteSnap(${s.id})">Delete</button></td>
-  </tr>`).join('');
-}
-
-async function selectSnap(id) {
-  const res = await fetch(`/api/snapshots/${id}/select?profile=${encodeURIComponent(COMPLIANCE_PROFILE)}`, { method: 'POST', headers: csrfHeaders() });
-  BUNDLE = await res.json();
-  renderAll();
-}
-
-function switchMspView(view, btn) {
-  document.querySelectorAll('#mspSubTabs .pill').forEach(p => p.classList.remove('active'));
-  if (btn) btn.classList.add('active');
-  document.getElementById('mspViewFleet').classList.toggle('hidden', view !== 'fleet');
-  document.getElementById('mspViewSnaps').classList.toggle('hidden', view !== 'snaps');
-  document.getElementById('mspFleetActions').classList.toggle('hidden', view !== 'fleet');
-  document.getElementById('mspDiffActions').classList.toggle('hidden', view !== 'snaps');
-}
-
-function toggleFleetSort(col) {
-  if (FLEET_SORT.col === col) FLEET_SORT.dir *= -1;
-  else { FLEET_SORT.col = col; FLEET_SORT.dir = 1; }
-  renderFleetTable();
-}
-
-async function loadFleetTargets() {
-  const res = await fetch('/api/targets');
-  if (!res.ok) return;
-  FLEET_TARGETS = await res.json();
-  renderFleetTable();
-}
-
-function renderFleetTable() {
-  const tbody = document.getElementById('fleetTbody');
-  if (!tbody) return;
-  const sorted = [...FLEET_TARGETS].sort((a, b) => {
-    const col = FLEET_SORT.col;
-    const va = a[col] ?? '', vb = b[col] ?? '';
-    if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * FLEET_SORT.dir;
-    return String(va).localeCompare(String(vb), undefined, { numeric: true }) * FLEET_SORT.dir;
-  });
-  updateSortHeaders('data-fsort', FLEET_SORT);
-  if (!sorted.length) {
-    tbody.innerHTML = `<tr><td colspan="9" style="color:var(--muted); text-align:center; padding:24px;">No saved firewall targets yet. Click <b>+ Add Firewall Target</b> above.</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = sorted.map(t => {
-    const score = t.last_score != null ? `<strong style="color:${t.last_score >= 85 ? 'var(--emerald)' : t.last_score >= 60 ? 'var(--amber)' : 'var(--rose)'}">${t.last_score}/100</strong>` : '-';
-    const dCls = t.drift_status === 'clean' ? 'b-pass' : t.drift_status === 'drifted' ? 'b-medium' : t.drift_status === 'error' ? 'b-block' : 'b-info';
-    const syncTxt = t.last_sync_at ? t.last_sync_at.slice(0, 19).replace('T', ' ') : 'Never';
-    const detail = t.last_error ? t.last_error : t.drift_summary;
-    return `<tr>
-      <td><strong>${escHtml(t.client_name)}</strong></td>
-      <td>${escHtml(t.site_name || '-')}</td>
-      <td style="color:var(--cyan);">${escHtml(t.url)}</td>
-      <td>${score}</td>
-      <td>${t.last_findings != null ? t.last_findings : '-'}</td>
-      <td><span class="badge ${dCls}">${escHtml(t.drift_status)}</span> <span style="font-size:10.5px; color:var(--muted);">${escHtml(detail || '')}</span></td>
-      <td>${escHtml(syncTxt)}</td>
-      <td>${t.poll_interval_mins > 0 ? t.poll_interval_mins + 'm' : 'Manual'}</td>
-      <td style="display:flex; gap:4px;">
-        <button class="btn btn-primary" style="padding:3px 8px; font-size:11px;" onclick="syncTargetNow(${t.id})">Sync Now</button>
-        ${t.last_snapshot_id ? `<button class="btn" style="padding:3px 8px; font-size:11px;" onclick="selectSnap(${t.last_snapshot_id}); switchTabByName('topo')">Load</button>` : ''}
-        <button class="btn" style="padding:3px 8px; font-size:11px; color:var(--rose);" onclick="deleteTargetNow(${t.id})">Delete</button>
-      </td>
-    </tr>`;
-  }).join('');
-}
-
-async function submitAddTarget() {
-  const errEl = document.getElementById('tgtErr');
-  errEl.textContent = '';
-  const res = await fetch('/api/targets', {
-    method: 'POST',
-    headers: csrfHeaders({'Content-Type':'application/json'}),
-    body: JSON.stringify({
-      client_name: document.getElementById('tgtClient').value.trim(),
-      site_name: document.getElementById('tgtSite').value.trim(),
-      url: document.getElementById('tgtUrl').value.trim(),
-      key_file: document.getElementById('tgtKeyFile').value.trim(),
-      poll_interval_mins: parseInt(document.getElementById('tgtPoll').value || '60', 10),
-      insecure_tls: document.getElementById('tgtInsecure').checked,
-    })
-  });
-  if (!res.ok) { errEl.textContent = await res.text(); return; }
-  closeModal('addTargetModal');
-  loadFleetTargets();
-}
-
-async function syncTargetNow(id) {
-  document.getElementById('mspStatusMsg').textContent = `Syncing target #${id}...`;
-  const res = await fetch(`/api/targets/${id}/sync`, { method: 'POST', headers: csrfHeaders() });
-  document.getElementById('mspStatusMsg').textContent = res.ok ? `Target #${id} synced cleanly` : `Sync failed: ${await res.text()}`;
-  loadFleetTargets();
-  loadSnapshots();
-}
-
-async function syncAllTargets() {
-  document.getElementById('mspStatusMsg').textContent = 'Syncing all fleet targets...';
-  const res = await fetch('/api/targets/sync-all', { method: 'POST', headers: csrfHeaders() });
-  document.getElementById('mspStatusMsg').textContent = res.ok ? 'Fleet sync complete' : 'Fleet sync error';
-  loadFleetTargets();
-  loadSnapshots();
-}
-
-async function deleteTargetNow(id) {
-  const res = await fetch(`/api/targets/${id}`, { method: 'DELETE', headers: csrfHeaders() });
-  if (res.ok) loadFleetTargets();
-}
-
-async function openAlertModal() {
-  const res = await fetch('/api/alerts/config');
-  if (res.ok) {
-    const cfg = await res.json();
-    document.getElementById('alEnabled').checked = !!cfg.enabled;
-    document.getElementById('alType').value = cfg.webhook_type || 'ntfy';
-    document.getElementById('alUrl').value = cfg.webhook_url || '';
-    document.getElementById('alDrift').checked = !!cfg.alert_on_drift;
-    document.getElementById('alHigh').checked = !!cfg.alert_on_high_finding;
-  }
-  document.getElementById('alMsg').textContent = '';
-  openModal('alertModal');
-}
-
-async function saveAlertSettings() {
-  const payload = {
-    enabled: document.getElementById('alEnabled').checked,
-    webhook_type: document.getElementById('alType').value,
-    webhook_url: document.getElementById('alUrl').value.trim(),
-    alert_on_drift: document.getElementById('alDrift').checked,
-    alert_on_high_finding: document.getElementById('alHigh').checked,
-  };
-  const res = await fetch('/api/alerts/config', { method: 'PUT', headers: csrfHeaders({'Content-Type':'application/json'}), body: JSON.stringify(payload) });
-  document.getElementById('alMsg').textContent = res.ok ? 'Alert settings saved.' : `Error: ${await res.text()}`;
-}
-
-async function testAlertWebhook() {
-  document.getElementById('alMsg').textContent = 'Sending test webhook...';
-  const res = await fetch('/api/alerts/test', { method: 'POST', headers: csrfHeaders() });
-  document.getElementById('alMsg').textContent = res.ok ? 'Test alert delivered!' : `Failed: ${await res.text()}`;
-}
-
-async function deleteSnap(id) {
-  const res = await fetch(`/api/snapshots/${id}`, { method: 'DELETE', headers: csrfHeaders() });
-  if (res.ok) loadSnapshots();
-}
-
-async function runDiff() {
-  const a = document.getElementById('diffA').value;
-  const b = document.getElementById('diffB').value;
-  if (!a || !b) return;
-  const res = await fetch(`/api/diff?a=${a}&b=${b}`);
-  const d = await res.json();
-  const fmtList = (arr, color, sign) => arr.slice(0, 20).map(r => `
-    <div class="flow-row" style="border-left:3px solid ${color};">
-      <div style="font-family:var(--mono); font-size:11px; color:${color};">${sign} [${escHtml(r.interface)}] ${escHtml(r.action.toUpperCase())} ${escHtml(r.src)} → ${escHtml(r.dst)}${r.dst_port ? ':' + escHtml(r.dst_port) : ''}</div>
-      <div style="font-size:11px; color:var(--muted);">${escHtml(r.description || '-')}</div>
-    </div>`).join('') || '<div style="font-size:11.5px; color:var(--muted); margin-bottom:8px;">None</div>';
-
-  const modHtml = d.modified_rules.map(m => `
-    <div class="flow-row" style="border-left:3px solid var(--amber);">
-      <div style="font-family:var(--mono); font-size:11px; color:var(--amber);">~ [${escHtml(m.interface)}] ${escHtml(m.description || m.rule_id)}</div>
-      <div style="font-size:11px; color:var(--muted);">${escHtml(m.changes.join(' | '))}</div>
-    </div>`).join('') || '<div style="font-size:11.5px; color:var(--muted); margin-bottom:8px;">None</div>';
-
-  document.getElementById('diffOut').innerHTML = `
-    <div style="display:flex; gap:10px; font-family:var(--mono); font-size:12px; margin-bottom:12px;">
-      <span style="color:var(--emerald)">+${d.added_rules.length} added</span>
-      <span style="color:var(--rose)">-${d.removed_rules.length} removed</span>
-      <span style="color:var(--amber)">~${d.modified_rules.length} modified</span>
-      <span style="color:var(--violet)">Aliases +${d.added_aliases.length}/-${d.removed_aliases.length}</span>
-    </div>
-    <div class="insp-sec">Added Rules</div>${fmtList(d.added_rules, 'var(--emerald)', '+')}
-    <div class="insp-sec">Removed Rules</div>${fmtList(d.removed_rules, 'var(--rose)', '−')}
-    <div class="insp-sec">Modified Rules</div>${modHtml}`;
-}
-
-async function handleXmlFile(file) {
-  if (!file) return;
-  const xml = await file.text();
-  const client = document.getElementById('uploadClientName')?.value?.trim() || '';
-  const res = await fetch('/api/upload-xml', {
-    method: 'POST',
-    headers: csrfHeaders({
-      'Content-Type': 'application/xml',
-      'X-Gateview-Filename': file.name,
-      'X-Gateview-Client': client,
-    }),
-    body: xml
-  });
-  if (!res.ok) { alert(await res.text()); return; }
-  BUNDLE = await res.json();
-  closeModal('uploadModal');
-  renderAll();
-  loadSnapshots();
-}
-
-async function connectOpnSense() {
-  const errEl = document.getElementById('apiErr');
-  errEl.textContent = '';
-  const verifyTls = document.getElementById('apiVerifyTls')?.checked ?? false;
-  const payload = {
-    url: document.getElementById('apiUrl').value.trim(),
-    client_name: document.getElementById('apiClientName')?.value?.trim() || '',
-    key_file: document.getElementById('apiKeyFile').value.trim() || null,
-    api_key: document.getElementById('apiKey').value.trim() || null,
-    api_secret: document.getElementById('apiSecret').value.trim() || null,
-    insecure_tls: !verifyTls
-  };
-  const res = await fetch('/api/connect-opnsense', { method: 'POST', headers: csrfHeaders({'Content-Type':'application/json'}), body: JSON.stringify(payload) });
-  if (!res.ok) { errEl.textContent = await res.text(); return; }
-  BUNDLE = await res.json();
-  closeModal('opnsenseModal');
-  renderAll();
-  loadSnapshots();
-}
-
-function switchTabByName(name) {
-  document.querySelectorAll('section[id^="tab-"]').forEach(el => el.classList.add('hidden'));
-  document.getElementById(`tab-${name}`).classList.remove('hidden');
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
-}
-function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
-function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
-
-loadCurrent();
-</script>
+<script src="/world-110m.js"></script>
+<script src="/topology.js"></script>
+<script src="/geoip.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>

@@ -7,7 +7,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
-    response::{Html, IntoResponse},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
 use chrono::{DateTime, Utc};
@@ -23,15 +23,21 @@ use pf_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tower_http::compression::CompressionLayer;
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
+const THEME_JS: &str = include_str!("../../../web/theme.js");
+const APP_CSS: &str = include_str!("../../../web/app.css");
+const APP_JS: &str = include_str!("../../../web/app.js");
 const TOPOLOGY_JS: &str = include_str!("../../../web/topology.js");
 const WORLD_110M_JS: &str = include_str!("../../../web/world-110m.js");
 const GEOIP_JS: &str = include_str!("../../../web/geoip.js");
 const SAMPLE_XML: &str = include_str!("../../../fixtures/opnsense-sample.xml");
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
+const REPORT_PRINT_SCRIPT: &str = "document.getElementById('printReportBtn')?.addEventListener('click',function(){window.print();});";
+const REPORT_CSP_HEADER: &str = "default-src 'none'; script-src 'sha256-n/CnSBa2KiOkPNJZBaO/SebkfILY/fkHhSXPouZqK/k='; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
 
 struct AppState {
     db: Mutex<SnapshotDb>,
@@ -236,13 +242,12 @@ async fn send_webhook(cfg: &AlertSettings, title: &str, message: &str) -> Result
     if cfg.webhook_url.trim().is_empty() {
         return Err("Webhook URL is empty".to_string());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = opnsense_client::http_client(false)?;
+    let webhook_timeout = Duration::from_secs(8);
     let resp = match cfg.webhook_type.to_lowercase().as_str() {
         "ntfy" => client
             .post(&cfg.webhook_url)
+            .timeout(webhook_timeout)
             .header("Title", title)
             .header("Tags", "shield,warning")
             .body(message.to_string())
@@ -251,12 +256,14 @@ async fn send_webhook(cfg: &AlertSettings, title: &str, message: &str) -> Result
             .map_err(|e| e.to_string())?,
         "slack" => client
             .post(&cfg.webhook_url)
+            .timeout(webhook_timeout)
             .json(&serde_json::json!({ "text": format!("*{title}*\n{message}") }))
             .send()
             .await
             .map_err(|e| e.to_string())?,
         _ => client
             .post(&cfg.webhook_url)
+            .timeout(webhook_timeout)
             .json(&serde_json::json!({
                 "source": "gateview",
                 "title": title,
@@ -497,6 +504,9 @@ async fn main() {
 
     let app = Router::new()
         .route("/", get(serve_index))
+        .route("/theme.js", get(serve_theme_js))
+        .route("/app.css", get(serve_app_css))
+        .route("/app.js", get(serve_app_js))
         .route("/topology.js", get(serve_topology_js))
         .route("/world-110m.js", get(serve_world_110m_js))
         .route("/geoip.js", get(serve_geoip_js))
@@ -524,6 +534,7 @@ async fn main() {
         .route("/api/alerts/test", post(test_alert_webhook))
         .route("/api/export/markdown", get(export_markdown))
         .route("/api/export/report", get(export_html_report))
+        .layer(CompressionLayer::new())
         .with_state(state);
 
     let bind_addr =
@@ -561,6 +572,59 @@ fn open_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+fn fnv1a_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("W/\"{hash:016x}\"")
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag).trim();
+    if_none_match.split(',').any(|part| {
+        let candidate = part.trim();
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate).trim() == target
+    })
+}
+
+fn serve_static_asset(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    body: &'static str,
+    etag: &'static str,
+) -> Response {
+    let not_modified = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|val| etag_matches(val, etag));
+
+    if not_modified {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "public, no-cache"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "public, no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn serve_index(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let injected = INDEX_HTML.replace(
         "<meta charset=\"UTF-8\" />",
@@ -572,39 +636,70 @@ async fn serve_index(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     (
         [
             (header::CONTENT_SECURITY_POLICY, CSP_HEADER),
+            (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         Html(injected),
     )
 }
 
-async fn serve_topology_js() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
+async fn serve_theme_js(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
+        THEME_JS,
+        ETAG.get_or_init(|| fnv1a_etag(THEME_JS.as_bytes())),
+    )
+}
+
+async fn serve_app_css(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "text/css; charset=utf-8",
+        APP_CSS,
+        ETAG.get_or_init(|| fnv1a_etag(APP_CSS.as_bytes())),
+    )
+}
+
+async fn serve_app_js(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
+        APP_JS,
+        ETAG.get_or_init(|| fnv1a_etag(APP_JS.as_bytes())),
+    )
+}
+
+async fn serve_topology_js(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
         TOPOLOGY_JS,
+        ETAG.get_or_init(|| fnv1a_etag(TOPOLOGY_JS.as_bytes())),
     )
 }
 
-async fn serve_world_110m_js() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
+async fn serve_world_110m_js(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
         WORLD_110M_JS,
+        ETAG.get_or_init(|| fnv1a_etag(WORLD_110M_JS.as_bytes())),
     )
 }
 
-async fn serve_geoip_js() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
+async fn serve_geoip_js(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
         GEOIP_JS,
+        ETAG.get_or_init(|| fnv1a_etag(GEOIP_JS.as_bytes())),
     )
 }
 
@@ -1085,7 +1180,7 @@ async fn export_html_report(
                         html_escape(f.acceptance_reason.as_deref().unwrap_or("")),
                         f.acceptance_expires
                             .as_deref()
-                            .map(|e| format!("(expires {e})"))
+                            .map(|e| format!("(expires {})", html_escape(e)))
                             .unwrap_or_default()
                     )
                 } else {
@@ -1162,7 +1257,7 @@ async fn export_html_report(
 </style></head><body>
 <header>
   <div><h1 style="margin:0;font-size:22px;">Firewall Policy Audit: {host}</h1><div class="muted">{plat:?} · Profile: {prof} · Source: {src} · {ts}</div></div>
-  <div style="text-align:right;"><div class="score">{score}/100</div><button class="print-btn" onclick="window.print()">Print / Save PDF</button></div>
+  <div style="text-align:right;"><div class="score">{score}/100</div><button class="print-btn" id="printReportBtn" type="button">Print / Save PDF</button></div>
 </header>
 <h2>Summary</h2>
 <p><strong>Rules:</strong> {tot} total ({en} enabled, {auto} automatic) &nbsp;|&nbsp; <strong>Interfaces:</strong> {ifn} &nbsp;|&nbsp; <strong>Aliases:</strong> {aln} &nbsp;|&nbsp; <strong>NAT Forwards:</strong> {natn} &nbsp;|&nbsp; <strong>Accepted Risks:</strong> {accn}</p>
@@ -1172,6 +1267,7 @@ async fn export_html_report(
 <table><thead><tr><th>Source</th><th>Destination</th><th>Verdict</th><th>Rules</th><th>Ports</th></tr></thead><tbody>{matrix_rows_html}</tbody></table>
 <h2>Interfaces &amp; Subnets</h2>
 <table><thead><tr><th>ID</th><th>Zone</th><th>Device</th><th>CIDR</th></tr></thead><tbody>{ifaces_html}</tbody></table>
+<script>{report_script}</script>
 </body></html>"#,
         host = html_escape(&snap.hostname),
         plat = snap.platform,
@@ -1191,10 +1287,12 @@ async fn export_html_report(
         findings_html = findings_html,
         matrix_rows_html = matrix_rows_html,
         ifaces_html = ifaces_html,
+        report_script = REPORT_PRINT_SCRIPT,
     );
     (
         [
-            (header::CONTENT_SECURITY_POLICY, CSP_HEADER),
+            (header::CONTENT_SECURITY_POLICY, REPORT_CSP_HEADER),
+            (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         Html(html),
@@ -1684,5 +1782,21 @@ mod tests {
         let alias_and_rule = build_opnsense_geoip_snippet(&["CN".into(), "KP".into()], "alias_and_rule");
         assert!(alias_and_rule.contains("/api/firewall/filter/addRule"));
         assert!(alias_and_rule.contains("/api/firewall/filter/apply"));
+    }
+
+    #[test]
+    fn csp_and_etag_contracts_hold() {
+        assert!(!CSP_HEADER.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(CSP_HEADER.contains("script-src 'self';"));
+        assert!(REPORT_CSP_HEADER.contains("script-src 'sha256-"));
+        assert!(!REPORT_CSP_HEADER.contains("script-src 'unsafe-inline'"));
+
+        let tag = fnv1a_etag(b"hello gateview");
+        assert!(tag.starts_with("W/\""));
+        assert!(etag_matches(&tag, &tag));
+        assert!(etag_matches(&format!("\"other\", {tag}"), &tag));
+        assert!(etag_matches(tag.strip_prefix("W/").unwrap(), &tag));
+        assert!(etag_matches("*", &tag));
+        assert!(!etag_matches("W/\"deadbeef\"", &tag));
     }
 }

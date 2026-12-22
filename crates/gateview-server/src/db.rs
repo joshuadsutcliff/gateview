@@ -1,7 +1,11 @@
+use chrono::Utc;
 use pf_core::model::{FirewallSnapshot, RiskAcceptance};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+const TARGET_SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotSummary {
@@ -71,67 +75,25 @@ impl SnapshotDb {
         };
         std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating db dir: {e}"))?;
         let db_path = dir.join("gateview.db");
-        let conn = Connection::open(&db_path).map_err(|e| format!("SQLite open failed: {e}"))?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                client_name TEXT NOT NULL DEFAULT '',
-                hostname TEXT NOT NULL,
-                platform TEXT NOT NULL,
-                source TEXT NOT NULL,
-                captured_at TEXT NOT NULL,
-                rule_count INTEGER NOT NULL,
-                iface_count INTEGER NOT NULL,
-                payload_json TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS targets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                client_name TEXT NOT NULL,
-                site_name TEXT NOT NULL DEFAULT '',
-                url TEXT NOT NULL,
-                key_file TEXT NOT NULL,
-                insecure_tls INTEGER NOT NULL DEFAULT 0,
-                poll_interval_mins INTEGER NOT NULL DEFAULT 0,
-                tags TEXT NOT NULL DEFAULT '',
-                last_sync_at TEXT,
-                last_snapshot_id INTEGER,
-                last_score INTEGER,
-                last_findings INTEGER,
-                drift_status TEXT NOT NULL DEFAULT 'never',
-                drift_summary TEXT NOT NULL DEFAULT '',
-                last_error TEXT
-            );
-            CREATE TABLE IF NOT EXISTS risk_acceptances (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                hostname TEXT NOT NULL DEFAULT '',
-                rule_id TEXT NOT NULL,
-                finding_code TEXT NOT NULL,
-                reason TEXT NOT NULL,
-                accepted_by TEXT NOT NULL DEFAULT 'admin',
-                expires_at TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS alert_settings (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                webhook_url TEXT NOT NULL DEFAULT '',
-                webhook_type TEXT NOT NULL DEFAULT 'ntfy',
-                alert_on_drift INTEGER NOT NULL DEFAULT 1,
-                alert_on_high_finding INTEGER NOT NULL DEFAULT 1,
-                enabled INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS geoip_blocklist (
-                country_code TEXT PRIMARY KEY
-            );",
-        )
-        .map_err(|e| format!("SQLite init failed: {e}"))?;
-        let _ = conn.execute(
-            "ALTER TABLE snapshots ADD COLUMN client_name TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE snapshots ADD COLUMN raw_xml TEXT",
-            [],
-        );
+        Self::open_at(&db_path)
+    }
+
+    pub fn open_at(db_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating db dir {}: {e}", parent.display()))?;
+        }
+        let mut conn = Connection::open(db_path)
+            .map_err(|e| format!("SQLite open failed ({}): {e}", db_path.display()))?;
+        init_and_migrate(&mut conn, Some(db_path))?;
+        Ok(Self { conn })
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self, String> {
+        let mut conn = Connection::open_in_memory()
+            .map_err(|e| format!("SQLite in-memory open failed: {e}"))?;
+        init_and_migrate(&mut conn, None)?;
         Ok(Self { conn })
     }
 
@@ -483,5 +445,419 @@ impl SnapshotDb {
             }
         }
         Ok(())
+    }
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("Failed inspecting schema for {table}: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Failed reading schema rows for {table}: {e}"))?;
+    let mut cols = HashSet::new();
+    for row in rows {
+        cols.insert(row.map_err(|e| format!("Failed decoding column name: {e}"))?);
+    }
+    Ok(cols)
+}
+
+fn has_user_tables(conn: &Connection) -> Result<bool, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed checking existing tables: {e}"))?;
+    Ok(count > 0)
+}
+
+fn init_and_migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), String> {
+    let current_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("Failed reading PRAGMA user_version: {e}"))?;
+
+    if current_version > TARGET_SCHEMA_VERSION {
+        return Err(format!(
+            "Database schema version {current_version} is newer than supported version {TARGET_SCHEMA_VERSION}"
+        ));
+    }
+
+    let existing_tables = has_user_tables(conn)?;
+    if existing_tables
+        && current_version < TARGET_SCHEMA_VERSION
+        && let Some(path) = db_path
+    {
+        let non_empty_file = std::fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if non_empty_file {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("gateview.db");
+            let backup_path = path.with_file_name(format!("{file_name}.v{current_version}.bak"));
+            let backup_ready = std::fs::metadata(&backup_path)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
+            if !backup_ready {
+                let tmp_path =
+                    path.with_file_name(format!("{file_name}.v{current_version}.bak.tmp"));
+                match std::fs::remove_file(&tmp_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed removing stale SQLite backup temp file: {e}"
+                        ));
+                    }
+                }
+                let tmp_str = tmp_path
+                    .to_str()
+                    .ok_or_else(|| "Backup temp path is not valid UTF-8".to_string())?;
+                if let Err(e) = conn.execute("VACUUM INTO ?1", params![tmp_str]) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("Pre-upgrade SQLite backup failed: {e}"));
+                }
+                if let Err(e) = std::fs::rename(&tmp_path, &backup_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("Failed finalizing SQLite backup file: {e}"));
+                }
+            }
+        }
+    }
+
+    if current_version < 1 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting schema migration v1: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_name TEXT NOT NULL DEFAULT '',
+                hostname TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                source TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                rule_count INTEGER NOT NULL,
+                iface_count INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                raw_xml TEXT
+            );
+            CREATE TABLE IF NOT EXISTS targets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_name TEXT NOT NULL,
+                site_name TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL,
+                key_file TEXT NOT NULL,
+                insecure_tls INTEGER NOT NULL DEFAULT 0,
+                poll_interval_mins INTEGER NOT NULL DEFAULT 0,
+                tags TEXT NOT NULL DEFAULT '',
+                last_sync_at TEXT,
+                last_snapshot_id INTEGER,
+                last_score INTEGER,
+                last_findings INTEGER,
+                drift_status TEXT NOT NULL DEFAULT 'never',
+                drift_summary TEXT NOT NULL DEFAULT '',
+                last_error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS risk_acceptances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hostname TEXT NOT NULL DEFAULT '',
+                rule_id TEXT NOT NULL,
+                finding_code TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                accepted_by TEXT NOT NULL DEFAULT 'admin',
+                expires_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS alert_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                webhook_url TEXT NOT NULL DEFAULT '',
+                webhook_type TEXT NOT NULL DEFAULT 'ntfy',
+                alert_on_drift INTEGER NOT NULL DEFAULT 1,
+                alert_on_high_finding INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS geoip_blocklist (
+                country_code TEXT PRIMARY KEY
+            );",
+        )
+        .map_err(|e| format!("SQLite migration v1 DDL failed: {e}"))?;
+
+        let snap_cols = table_columns(&tx, "snapshots")?;
+        if !snap_cols.contains("client_name") {
+            tx.execute(
+                "ALTER TABLE snapshots ADD COLUMN client_name TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| format!("Failed adding snapshots.client_name column: {e}"))?;
+        }
+        if !snap_cols.contains("raw_xml") {
+            tx.execute("ALTER TABLE snapshots ADD COLUMN raw_xml TEXT", [])
+                .map_err(|e| format!("Failed adding snapshots.raw_xml column: {e}"))?;
+        }
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![1_i64, "initial_schema_v1", now],
+        )
+        .map_err(|e| format!("Failed recording schema migration v1: {e}"))?;
+        tx.execute_batch("PRAGMA user_version = 1;")
+            .map_err(|e| format!("Failed updating PRAGMA user_version to 1: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing schema migration v1: {e}"))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pf_core::model::Platform;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gateview-db-test-{}-{}-{label}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_snapshot() -> FirewallSnapshot {
+        FirewallSnapshot {
+            platform: Platform::OpnSense,
+            hostname: "fw-test.local".to_string(),
+            source: "unit-test".to_string(),
+            captured_at: "2026-12-22T00:00:00Z".to_string(),
+            interfaces: vec![],
+            aliases: HashMap::new(),
+            rules: vec![],
+            nat_rules: vec![],
+            active_states: None,
+            state_limit: None,
+        }
+    }
+
+    #[test]
+    fn fresh_db_initializes_schema_without_backup() {
+        let dir = temp_test_dir("fresh");
+        let db_path = dir.join("gateview.db");
+        let db = SnapshotDb::open_at(&db_path).expect("open fresh db");
+
+        let bak_path = dir.join("gateview.db.v0.bak");
+        assert!(!bak_path.exists(), "fresh DB must not create a backup file");
+
+        let user_ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, TARGET_SCHEMA_VERSION);
+
+        let mig_count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mig_count, 1);
+
+        let cols = table_columns(&db.conn, "snapshots").unwrap();
+        assert!(cols.contains("client_name"));
+        assert!(cols.contains("raw_xml"));
+
+        let id = db
+            .insert_with_xml(&sample_snapshot(), "Acme", Some("<opnsense/>"))
+            .unwrap();
+        assert_eq!(db.get_raw_xml(id).unwrap().as_deref(), Some("<opnsense/>"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_memory_db_works_without_backup() {
+        let db = SnapshotDb::open_in_memory().expect("open in-memory db");
+        let id = db.insert(&sample_snapshot(), "Lab").unwrap();
+        let list = db.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[0].client_name, "Lab");
+    }
+
+    #[test]
+    fn legacy_v0_db_creates_backup_upgrades_and_reopens_idempotently() {
+        let dir = temp_test_dir("legacy");
+        let db_path = dir.join("gateview.db");
+
+        // Build legacy v0 database missing client_name and raw_xml columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    hostname TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    rule_count INTEGER NOT NULL,
+                    iface_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                PRAGMA user_version = 0;",
+            )
+            .unwrap();
+            let json = serde_json::to_string(&sample_snapshot()).unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (hostname, platform, source, captured_at, rule_count, iface_count, payload_json)
+                 VALUES ('legacy-fw', 'opnsense', 'legacy', '2026-01-01T00:00:00Z', 0, 0, ?1)",
+                params![json],
+            )
+            .unwrap();
+        }
+
+        let upgraded = SnapshotDb::open_at(&db_path).expect("upgrade legacy v0 db");
+        let bak_path = dir.join("gateview.db.v0.bak");
+        assert!(bak_path.exists(), "legacy upgrade must create v0 backup");
+        assert!(std::fs::metadata(&bak_path).unwrap().len() > 0);
+
+        // Verify backup is a valid SQLite DB containing the pre-upgrade row.
+        {
+            let bak_conn = Connection::open(&bak_path).unwrap();
+            let bak_cols = table_columns(&bak_conn, "snapshots").unwrap();
+            assert!(!bak_cols.contains("raw_xml"));
+            let cnt: i64 = bak_conn
+                .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt, 1);
+        }
+
+        let user_ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, TARGET_SCHEMA_VERSION);
+
+        let list = upgraded.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].hostname, "legacy-fw");
+        assert_eq!(list[0].client_name, "");
+        assert_eq!(upgraded.get_raw_xml(list[0].id).unwrap(), None);
+
+        let id2 = upgraded
+            .insert_with_xml(&sample_snapshot(), "PostUpgrade", Some("<pfsense/>"))
+            .unwrap();
+        assert_eq!(
+            upgraded.get_raw_xml(id2).unwrap().as_deref(),
+            Some("<pfsense/>")
+        );
+        drop(upgraded);
+
+        // Idempotent reopen must NOT create a v1 backup or duplicate migration rows.
+        let reopened = SnapshotDb::open_at(&db_path).expect("reopen upgraded db");
+        assert!(!dir.join("gateview.db.v1.bak").exists());
+        let mig_count: i64 = reopened
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mig_count, 1);
+        assert_eq!(reopened.list().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v0_backup_replaces_empty_bak_and_stale_tmp() {
+        let dir = temp_test_dir("stale-tmp");
+        let db_path = dir.join("gateview.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    hostname TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    rule_count INTEGER NOT NULL,
+                    iface_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        }
+
+        let bak_path = dir.join("gateview.db.v0.bak");
+        let tmp_path = dir.join("gateview.db.v0.bak.tmp");
+        std::fs::write(&bak_path, b"").unwrap();
+        std::fs::write(&tmp_path, b"stale partial vacuum").unwrap();
+
+        let _upgraded = SnapshotDb::open_at(&db_path).expect("upgrade replaces 0-byte bak and stale tmp");
+        assert!(!tmp_path.exists(), "tmp backup file must be renamed away");
+        assert!(std::fs::metadata(&bak_path).unwrap().len() > 0, "0-byte bak must be replaced");
+        let bak_conn = Connection::open(&bak_path).unwrap();
+        assert!(has_user_tables(&bak_conn).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v0_backup_skips_non_empty_bak_and_cleans_tmp_on_rename_failure() {
+        let dir = temp_test_dir("bak-existing");
+        let db_path = dir.join("gateview.db");
+        let create_v0 = |p: &Path| {
+            let conn = Connection::open(p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    hostname TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    rule_count INTEGER NOT NULL,
+                    iface_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        };
+
+        create_v0(&db_path);
+        let bak_path = dir.join("gateview.db.v0.bak");
+        let sentinel = b"existing-non-empty-backup";
+        std::fs::write(&bak_path, sentinel).unwrap();
+        let _upgraded = SnapshotDb::open_at(&db_path).expect("upgrade skips existing non-empty bak");
+        assert_eq!(std::fs::read(&bak_path).unwrap(), sentinel);
+
+        let dir_err = temp_test_dir("bak-dir");
+        let db_path_err = dir_err.join("gateview.db");
+        create_v0(&db_path_err);
+        let bak_dir = dir_err.join("gateview.db.v0.bak");
+        std::fs::create_dir(&bak_dir).unwrap();
+        let err = SnapshotDb::open_at(&db_path_err).err().expect("directory at .bak must fail rename");
+        assert!(err.contains("Failed finalizing SQLite backup file"), "unexpected err: {err}");
+        assert!(
+            !dir_err.join("gateview.db.v0.bak.tmp").exists(),
+            "temp backup file must be removed when rename fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_err);
     }
 }
