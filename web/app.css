@@ -922,21 +922,96 @@ canvas#geoGlobeCanvas {
   display: block;
   cursor: grab;
 }
+/* ---- Topology Integrated Toolbar (Zero Canvas Overlap on Desktop & Mobile) ---- */
+.topo-wrap {
+  display: flex;
+  flex-direction: column;
+}
+.topo-wrap .canvas-float-bar {
+  position: static;
+  flex-shrink: 0;
+  padding: 6px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  pointer-events: auto;
+  align-items: center;
+  gap: 6px;
+}
+.topo-wrap .float-cluster {
+  box-shadow: none;
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+  backdrop-filter: none;
+  gap: 4px;
+}
+.topo-wrap .float-cluster select {
+  font-size: 11.5px;
+  padding: 2px 6px;
+  max-width: 148px;
+}
+.topo-wrap .float-cluster .btn-sm {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.topo-wrap svg#topoSvg {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+
 .topo-node:focus-visible { outline: none; }
-.topo-node:focus-visible rect,
-.topo-node:focus-visible path {
+.topo-node:focus-visible > rect:first-of-type,
+.topo-node:focus-visible > path:first-of-type,
+.topo-tier-header:focus-visible > rect:first-of-type {
   stroke: var(--accent);
   stroke-width: 3;
+}
+.topo-tier-header:focus-visible { outline: none; }
+
+@keyframes topo-flow-dash {
+  from { stroke-dashoffset: 40; }
+  to { stroke-dashoffset: 0; }
+}
+.topo-edge-flow {
+  animation: topo-flow-dash 1.3s linear infinite;
+}
+svg#topoSvg.topo-page-hidden .topo-edge-flow {
+  animation-play-state: paused;
+}
+
+.topo-status-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--border-strong);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+#btnTopoGroup.active,
+#btnTopoExpandAll.active,
+#btnTopoFlow.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--border-hi);
+}
+#btnTopoFlow:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .topo-legend {
   flex-shrink: 0;
   display: flex;
-  gap: 14px;
+  gap: 8px 12px;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--muted);
   background: var(--bg-rail);
   padding: 5px 12px;
@@ -1951,4 +2026,5 @@ dialog.drawer-dialog .dialog-panel {
     scroll-behavior: auto !important;
   }
   .skeleton-line { animation: none; }
+  .topo-edge-flow { animation: none !important; display: none !important; }
 }

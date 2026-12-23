@@ -2442,6 +2442,7 @@ function bindEvents() {
       else if (a === 'jump-audit') { switchTabByName('rules'); document.getElementById('rulesTopStrip').classList.remove('hidden'); }
       else if (a === 'open-alias-drawer') openAliasNatDrawer();
       else if (a === 'export-svg') { closeMenus(); if (typeof exportTopoSvg === 'function') exportTopoSvg(); }
+      else if (a === 'export-drawio') { closeMenus(); if (typeof exportTopoDrawio === 'function') exportTopoDrawio(); }
       else if (a === 'topo-fit') fitTopoView();
       else if (a === 'topo-reset') clearTopoFocus();
       else if (a === 'toggle-whatif') toggleWhatIfMode();

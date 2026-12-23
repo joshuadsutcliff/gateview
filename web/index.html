@@ -191,6 +191,13 @@
                       <option value="hybrid">Hybrid</option>
                     </optgroup>
                   </select>
+                  <label for="topoViewSelect" class="sr-only">Topology view projection</label>
+                  <select id="topoViewSelect" aria-label="Topology view projection">
+                    <option value="all">All Flows</option>
+                    <option value="reachability">Allow / Reachability</option>
+                    <option value="violations">Trust Violations</option>
+                    <option value="blast">Blast Radius</option>
+                  </select>
                   <div class="pill-group" id="actionFilterGroup" role="group" aria-label="Flow action filter">
                     <button type="button" class="pill active" data-topo-action="all" aria-pressed="true">All</button>
                     <button type="button" class="pill" data-topo-action="pass" aria-pressed="false">Pass</button>
@@ -201,6 +208,9 @@
                     <button type="button" class="pill" data-topo-dir="out" aria-pressed="false">Out</button>
                     <button type="button" class="pill" data-topo-dir="in" aria-pressed="false">In</button>
                   </div>
+                  <button type="button" class="btn btn-sm" id="btnTopoGroup" aria-pressed="false">Tiers: Off</button>
+                  <button type="button" class="btn btn-sm hidden" id="btnTopoExpandAll" aria-pressed="false">Expand All</button>
+                  <button type="button" class="btn btn-sm" id="btnTopoFlow" aria-pressed="false" title="Animate focused paths only (zero idle CPU)">Flow</button>
                 </div>
 
                 <div class="float-cluster">
@@ -221,8 +231,9 @@
                 <span><i class="dot" style="background:var(--warn)"></i>WAN / Inward</span>
                 <span><i class="dot" style="background:var(--cobalt)"></i>Trusted / Core</span>
                 <span><i class="dot" style="background:var(--vpn)"></i>VPN / Untrusted</span>
+                <span id="topoStatusChip" class="topo-status-chip hidden" role="status" aria-live="polite"></span>
               </div>
-              <span class="legend-hint">Wheel: zoom · Drag: pan · Double-click: fit · Click edge or rules ↗</span>
+              <span class="legend-hint">Wheel: zoom · Drag: pan · Click tier to expand</span>
             </div>
           </div>
           <div class="splitter" data-split-target="topoInspector" role="separator" aria-orientation="vertical" aria-label="Resize topology inspector"></div>
@@ -554,6 +565,10 @@
   <button type="button" class="menu-item" role="menuitem" data-action="export-svg">
     <span>Topology Diagram</span>
     <span class="text-muted mono" style="font-size:10px;">.svg</span>
+  </button>
+  <button type="button" class="menu-item" role="menuitem" data-action="export-drawio">
+    <span>Editable Diagram</span>
+    <span class="text-muted mono" style="font-size:10px;">.drawio</span>
   </button>
 </div>
 
