@@ -344,15 +344,33 @@ async function refreshGeoPushPreview() {
     if (outEl) {
       outEl.textContent = body.opnsense_snippet || JSON.stringify(body, null, 2);
     }
+    const msgEl = document.getElementById('geoPushStatusMsg');
+    const liveEnabled = body.live_push_enabled === true;
+    if (msgEl) {
+      if (!liveEnabled) {
+        msgEl.className = 'form-msg';
+        msgEl.textContent = 'Experimental live push is disabled by default. Set GATEVIEW_ENABLE_LIVE_PUSH=1 and restart Gateview to enable live OPNsense pushes; dry-run diff and snippet remain available.';
+      } else {
+        msgEl.textContent = '';
+      }
+    }
     if (pushBtn) {
-      if (!body.target_configured && typeof window.disarmHoldButtons === 'function') {
+      const canLive = !!body.target_configured && liveEnabled;
+      if (!canLive && typeof window.disarmHoldButtons === 'function') {
         window.disarmHoldButtons(pushBtn);
       }
-      pushBtn.disabled = !body.target_configured;
-      pushBtn.title = body.target_configured
-        ? `Hold to push to ${body.target_url}`
-        : 'Configure an OPNsense fleet target in Fleet & Snaps first';
-      syncGeoPushButtonLabel(body.push_mode);
+      pushBtn.disabled = !canLive;
+      pushBtn.title = !liveEnabled
+        ? 'Set GATEVIEW_ENABLE_LIVE_PUSH=1 and restart Gateview to enable experimental live push'
+        : body.target_configured
+          ? `Experimental: hold to push to ${body.target_url}`
+          : 'Configure an OPNsense fleet target in Fleet & Snaps first';
+      if (!liveEnabled) {
+        const span = pushBtn.querySelector('span');
+        if (span) span.textContent = 'Live Push Disabled (Opt-In)';
+      } else {
+        syncGeoPushButtonLabel(body.push_mode);
+      }
     }
   } catch (err) {
     if (seq !== GEO_STATE.pushPreviewSeq) return;
@@ -420,7 +438,9 @@ async function executeGeoIpPush() {
       msgEl.textContent = `Push error: ${err?.message || 'network timeout'}`;
     }
   } finally {
-    if (pushBtn && GEO_STATE.lastPushPreview?.target_configured) pushBtn.disabled = false;
+    if (pushBtn && GEO_STATE.lastPushPreview?.target_configured && GEO_STATE.lastPushPreview?.live_push_enabled) {
+      pushBtn.disabled = false;
+    }
   }
 }
 

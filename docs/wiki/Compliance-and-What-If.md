@@ -1,39 +1,36 @@
-# Compliance Audits and What-If Sandbox
+# Compliance Audits, Exposure Board, Consolidation, and What-If
 
-Gateview audits firewall rulebases out of 100 and lets you test changes in memory before touching a production appliance.
+Gateview audits firewall rulebases out of 100, maps externally exposed WAN services, proposes safe rule merges, and lets you author and test rule changes in memory before touching production.
 
-![Gateview Rules and Audit in What-If Sandbox mode](../screenshots/whatif-sandbox.png)
+![Gateview External Exposure Board](../screenshots/exposure-board.png)
 
 ## Compliance Profiles
 
-Select a profile from the top-left dropdown in **Rules & Audit**:
+Select a profile from **Rules & Audit**:
 
-- **Standard Hygiene:** Flags shadowed/unreachable rules, CIDR and port-range subset shadowing, WAN allow-any rules, unresolved external aliases, disabled rules, and zero-hit rules on live API snapshots.
-- **Cyber Insurance:** Adds strict checks for exposed remote administration ports on WAN (RDP `3389`, SSH `22`, SMB `445`, WinRM) and unlogged block rules.
-- **CIS Benchmark:** Enforces explicit logging on block/reject rules and strict ingress hygiene.
-- **PCI-DSS:** Flags unrestricted egress (`any -> any`) from sensitive segments, cleartext protocols, and missing WAN logging.
+- **Standard Hygiene:** Shadowed/unreachable rules, CIDR and port-range subset shadowing, WAN allow-any rules, unresolved external aliases, disabled rules, and zero-hit rules on live API snapshots.
+- **Cyber Insurance:** Exposed remote administration ports on WAN (RDP `3389`, SSH `22`, SMB `445`, WinRM) and unlogged block rules.
+- **CIS Benchmark:** Explicit logging on block/reject rules and strict ingress hygiene.
+- **PCI-DSS:** Unrestricted egress (`any -> any`) from sensitive segments, cleartext protocols, and missing WAN logging.
 
-## Risk Acceptances
+## External Exposure Board
 
-Not every audit finding should be removed immediately. Click **Accept Risk** on any finding card to record:
+Open **External Exposure** inside **Rules & Audit** to see every path reachable from WAN or untrusted zones:
 
-- The rule ID and finding code
-- A business justification
-- The reviewer name (`accepted_by`)
-- An optional expiration date (`YYYY-MM-DD`)
+- Correlates inbound NAT/RDR port forwards with matching WAN pass rules and resolved hostnames.
+- Flags high-risk exposed ports (`22`, `3389`, `445`, `5900`, `23`, `80`, `21`, database ports), logging gaps, and whether Geo-IP blocking sits ahead of the rule.
+- Assigns a clear risk tier (`Critical`, `High`, `Medium`, `Low`) with one-click **Trace Packet** and **Inspect Rule** jumps.
 
-Active acceptances suppress the finding from the active score until expiration. Expired acceptances automatically resurface so stale exceptions are reviewed.
+## Rule Consolidation & Zero-Hit Decay
 
-## Safe-to-Prune Assistant
+- **Safe Rule Consolidation:** Detects adjacent rules on the same interface, action, direction, quick flag, source, and destination that differ only by port or host IP without crossing an intervening conflicting rule. Click **Preview in What-If** to verify exact score and assertion deltas in memory.
+- **Zero-Hit Decay:** Filter by 30d, 60d, 90d, or Any Zero-Hit across historical snapshots. Decay stays honest across OPNsense reboots and missing stats (`Unknown` when hit counts are absent).
 
-Click **Safe-to-Prune** to group disabled rules and rules provably shadowed by earlier `quick` rules (including CIDR-subset and port-range-subset shadowing). Use this list as a starting point for rulebase cleanup inside the What-If Sandbox.
+## What-If Sandbox, Rule Authoring & Experimental Live Push
 
-## What-If Sandbox
+Click **What-If Sandbox** to:
 
-Click **What-If Sandbox** to enter in-memory simulation mode:
-
-- Toggle rules on or off with checkboxes.
-- Reorder rules with the up/down arrows.
-- Remove shadowed or obsolete rules.
-
-Gateview recalculates the compliance score, resolved/new findings, and zone matrix deltas live without touching your firewall. When you are ready to apply offline changes, click **Export Patched XML**.
+- Toggle, reorder, delete, **create new rules**, or **edit rule fields inline**.
+- Watch live **Policy Assertion deltas** (`PASS -> FAIL` regressions highlighted immediately), Compliance Score deltas, External Exposure deltas, and Zone Matrix updates.
+- Click **Export Patched XML** on OPNsense or pfSense XML snapshots for lossless write-back with anti-lockout checks.
+- Click **Push Live (Experimental)** on live OPNsense MVC snapshots to inspect a dry-run diff and pre-flight safety checklist. Live mutations (`/api/whatif/push-apply`) are disabled by default and require `GATEVIEW_ENABLE_LIVE_PUSH=1`, using OPNsense's 60-second confirm-or-auto-revert rollback window and recording every push in SQLite `push_audit_log`.

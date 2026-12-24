@@ -10,9 +10,15 @@ use pf_core::sanitize_xml::try_sanitize_config_xml_for_gitops;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+const GIT_LOCAL_TIMEOUT_SECS: u64 = 30;
+const GIT_PUSH_TIMEOUT_SECS: u64 = 45;
+const STALE_GIT_LOCK_AGE_SECS: u64 = 600; // 10 minutes
+const STALE_TEMP_INDEX_AGE_SECS: u64 = 3600; // 1 hour
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GitOpsRunResult {
@@ -382,6 +388,118 @@ impl Drop for TempIndexGuard {
     }
 }
 
+/// Checks known Git lock files inside `canonical_repo/.git` before mutating the repository.
+/// - Refuses symlinks (security block).
+/// - Refuses fresh lock files (< `stale_age`) with a clear actionable error so an active
+///   external `git` process is never clobbered.
+/// - Recovers stale regular lock files (>= `stale_age`) left behind by OOM/power-loss crashes.
+fn check_and_recover_git_locks(
+    canonical_repo: &Path,
+    branch: &str,
+    stale_age: Duration,
+) -> Result<(), String> {
+    let dot_git = canonical_repo.join(".git");
+    if !dot_git.exists() {
+        return Ok(());
+    }
+    let branch_lock_rel = format!("refs/heads/{branch}.lock");
+    let candidates = [
+        "index.lock",
+        "HEAD.lock",
+        "config.lock",
+        "packed-refs.lock",
+        branch_lock_rel.as_str(),
+    ];
+    let now = SystemTime::now();
+    for rel in candidates {
+        let lock_path = dot_git.join(rel);
+        let meta = match std::fs::symlink_metadata(&lock_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting Git lock file '.git/{rel}': {e}"
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security block: refusing symlink at Git lock path '.git/{rel}'"
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "Git lock path '.git/{rel}' exists and is not a regular file"
+            ));
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .unwrap_or(Duration::ZERO);
+        if age >= stale_age {
+            std::fs::remove_file(&lock_path).map_err(|e| {
+                format!("Failed removing stale Git lock file '.git/{rel}': {e}")
+            })?;
+        } else {
+            return Err(format!(
+                "Git repository lock '.git/{rel}' is currently active (age {}s). Wait for any external git operation to finish, or remove the stale lock if no git process is running.",
+                age.as_secs()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort cleanup of orphaned `.tmp` artifact files in `host_dir` and orphaned
+/// `gateview-gitops-idx-*` temp index files in `temp_dir` left behind after SIGKILL/OOM.
+fn cleanup_stale_gitops_temps(host_dir: &Path, stale_age: Duration) {
+    let now = SystemTime::now();
+    if let Ok(entries) = std::fs::read_dir(host_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !(s.starts_with('.') && s.ends_with(".tmp")) {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= stale_age)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let idx_age = Duration::from_secs(STALE_TEMP_INDEX_AGE_SECS);
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with("gateview-gitops-idx-") {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= idx_age)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 fn redact_brief_text(raw: &str) -> String {
     let upper = raw.to_ascii_uppercase();
     if upper.contains("-----BEGIN ") && (upper.contains("PRIVATE KEY") || upper.contains("OPENSSH PRIVATE KEY") || upper.contains("OPENVPN STATIC KEY")) {
@@ -485,6 +603,28 @@ fn run_git_with_index(
         .spawn()
         .map_err(|e| format!("Failed launching git binary: {e}"))?;
 
+    // Drain stdout and stderr concurrently on dedicated threads via bounded mpsc channels
+    // to prevent 64 KB pipe deadlocks AND guarantee timeout returns promptly even if a
+    // grandchild helper (ssh / git-remote-https) inherited a pipe FD.
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (tx_out, rx_out) = std::sync::mpsc::channel();
+    let (tx_err, rx_err) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        let _ = tx_out.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        let _ = tx_err.send(buf);
+    });
+
     if let Some(input) = stdin_payload
         && let Some(mut stdin) = child.stdin.take()
     {
@@ -493,13 +633,48 @@ fn run_git_with_index(
             .map_err(|e| format!("Failed writing commit message to git stdin: {e}"))?;
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed waiting on git command: {e}"))?;
+    let timeout_secs = if args.first().copied() == Some("push") {
+        GIT_PUSH_TIMEOUT_SECS
+    } else {
+        GIT_LOCAL_TIMEOUT_SECS
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = rx_out.recv_timeout(Duration::from_millis(250));
+                    let _ = rx_err.recv_timeout(Duration::from_millis(250));
+                    return Err(format!(
+                        "git {} timed out after {timeout_secs}s and was terminated",
+                        args.first().copied().unwrap_or("")
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = rx_out.recv_timeout(Duration::from_millis(250));
+                let _ = rx_err.recv_timeout(Duration::from_millis(250));
+                return Err(format!("Failed waiting on git command: {e}"));
+            }
+        }
+    };
 
-    if !output.status.success() {
-        let stderr = redact_url_credentials(&String::from_utf8_lossy(&output.stderr));
-        let stdout = redact_url_credentials(&String::from_utf8_lossy(&output.stdout));
+    let stdout_bytes = rx_out
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_default();
+    let stderr_bytes = rx_err
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr = redact_url_credentials(&String::from_utf8_lossy(&stderr_bytes));
+        let stdout = redact_url_credentials(&String::from_utf8_lossy(&stdout_bytes));
         let detail = if !stderr.trim().is_empty() {
             stderr.trim().to_string()
         } else {
@@ -508,11 +683,11 @@ fn run_git_with_index(
         return Err(format!(
             "git {} failed (status {:?}): {detail}",
             args.first().copied().unwrap_or(""),
-            output.status.code()
+            status.code()
         ));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string())
 }
 
 fn eval_date_for_snapshot(snap: &FirewallSnapshot) -> String {
@@ -842,6 +1017,10 @@ pub fn execute_gitops_backup(
 
     let client_dir = ensure_confined_subdir(&repo_dir, &client_slug, &repo_dir)?;
     let host_dir = ensure_confined_subdir(&client_dir, &host_slug, &repo_dir)?;
+
+    let stale_age = Duration::from_secs(STALE_GIT_LOCK_AGE_SECS);
+    check_and_recover_git_locks(&repo_dir, &valid_cfg.branch, stale_age)?;
+    cleanup_stale_gitops_temps(&host_dir, stale_age);
 
     let eval_date = eval_date_for_snapshot(&input.snapshot);
     let audit = audit_snapshot_with_profile(
@@ -1280,6 +1459,83 @@ mod tests {
             .output()
             .unwrap();
         assert!(String::from_utf8_lossy(&staged_after.stdout).contains("unrelated-secret.txt"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_xml_vendor_gitops_commits_two_artifacts_and_handles_git_locks_safely() {
+        let base = temp_gitops_dir("nonxml-locks");
+        let ts_raw = include_str!("../../../fixtures/tailscale-policy-sample.hujson");
+        let snap = pf_core::parse_config::parse_firewall_config(
+            ts_raw,
+            "tailscale-policy-sample.hujson",
+            "BranchNet",
+            "2026-12-24T12:00:00Z",
+        )
+        .unwrap();
+        let cfg = GitOpsSettings {
+            enabled: true,
+            repo_subdir: "multi-vendor".to_string(),
+            author_name: "Gateview Bot".to_string(),
+            author_email: "bot@gateview.local".to_string(),
+            branch: "main".to_string(),
+            auto_commit_on_drift: true,
+            auto_push: false,
+            last_commit_sha: None,
+            last_commit_at: None,
+            last_error: None,
+        };
+        let input = GitOpsSnapshotInput {
+            client_name: "BranchNet".to_string(),
+            snapshot: snap,
+            // Even if stray raw_xml were supplied, non-XML platform must never write config-sanitized.xml
+            raw_xml: Some("<not-used/>".to_string()),
+            acceptances: vec![],
+            assertions: vec![],
+            db_hosts: vec![],
+            reason: "tailscale baseline".to_string(),
+        };
+
+        let res1 = execute_gitops_backup(&base, &cfg, &input).expect("non-XML vendor backup");
+        assert!(res1.committed);
+        assert_eq!(res1.files_written.len(), 2);
+        assert!(res1.files_written.iter().all(|f| !f.ends_with("config-sanitized.xml")));
+
+        let host_dir = base.join("multi-vendor").join("branchnet").join("branchnet");
+        assert!(!host_dir.join("config-sanitized.xml").exists());
+        assert!(host_dir.join("audit-brief.md").exists());
+        assert!(host_dir.join("snapshot-summary.json").exists());
+
+        // Second identical run is an idempotent no-op
+        let res2 = execute_gitops_backup(&base, &cfg, &input).expect("idempotent vendor backup");
+        assert!(!res2.committed);
+
+        // Fresh .git/HEAD.lock must be refused with an actionable error (not clobbered!)
+        let head_lock = base.join("multi-vendor").join(".git").join("HEAD.lock");
+        std::fs::write(&head_lock, b"active-lock").unwrap();
+        let err = execute_gitops_backup(&base, &cfg, &input)
+            .expect_err("fresh git lock must return actionable error");
+        assert!(err.contains("HEAD.lock"), "got: {err}");
+        assert!(head_lock.exists(), "fresh lock must not be deleted");
+
+        // Stale regular lock (age >= 0s threshold in unit helper) recovers cleanly
+        check_and_recover_git_locks(&base.join("multi-vendor"), "main", Duration::ZERO)
+            .expect("stale lock recovery");
+        assert!(!head_lock.exists(), "stale lock should be cleaned up");
+
+        // Symlink at .git/HEAD.lock must ALWAYS fail closed (never follow/unlink target)
+        #[cfg(unix)]
+        {
+            let outside_target = base.join("victim.txt");
+            std::fs::write(&outside_target, b"keep-me").unwrap();
+            std::os::unix::fs::symlink(&outside_target, &head_lock).unwrap();
+            let sym_err = check_and_recover_git_locks(&base.join("multi-vendor"), "main", Duration::ZERO)
+                .expect_err("symlink lock must fail closed");
+            assert!(sym_err.contains("symlink"), "got: {sym_err}");
+            assert!(outside_target.exists());
+            let _ = std::fs::remove_file(&head_lock);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

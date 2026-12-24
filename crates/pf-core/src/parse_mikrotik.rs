@@ -350,6 +350,20 @@ pub fn parse_mikrotik_rsc(
                     }
                 }
             }
+            "/ipv6 address" => {
+                if is_yes(attrs.get("disabled")) {
+                    continue;
+                }
+                if let (Some(addr), Some(iface)) = (attrs.get("address"), attrs.get("interface")) {
+                    register_iface(&mut iface_order, iface);
+                    if let Ok(net) = addr.trim().parse::<IpNet>() {
+                        // Preserve existing IPv4 address if already present on dual-stack interfaces.
+                        iface_addr
+                            .entry(iface.to_ascii_lowercase())
+                            .or_insert_with(|| (net.addr().to_string(), net.trunc().to_string()));
+                    }
+                }
+            }
             "/ip firewall address-list" | "/ipv6 firewall address-list" => {
                 if is_yes(attrs.get("disabled")) {
                     continue;

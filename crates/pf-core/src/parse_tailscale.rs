@@ -145,6 +145,17 @@ fn split_tailscale_dst(raw: &str) -> (String, Option<String>) {
     if let Some((target, port_raw)) = s.rsplit_once(':') {
         let t = target.trim();
         let p = port_raw.trim();
+        // Guard against splitting bare identity selectors like `tag:servers`, `group:ops`,
+        // or `autogroup:internet` when a partial/malformed ACL omits `:port`.
+        let looks_like_bare_identity =
+            matches!(t.to_ascii_lowercase().as_str(), "tag" | "group" | "autogroup")
+                && p != "*"
+                && !p
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-' || c == ',');
+        if looks_like_bare_identity {
+            return (s.to_string(), None);
+        }
         let target_norm = if t.is_empty() || t == "*" {
             "any".to_string()
         } else {

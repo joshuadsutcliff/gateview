@@ -169,7 +169,11 @@
 
     <div id="appErrorBanner" class="app-error-banner hidden" role="alert">
       <span id="appErrorText"></span>
-      <button type="button" class="btn btn-sm" data-action="retry-load">Retry</button>
+      <div class="subbar-group" style="gap:6px;">
+        <a id="appErrorSignIn" class="btn btn-sm btn-primary hidden" href="/login?error=expired">Sign In</a>
+        <button type="button" class="btn btn-sm btn-primary hidden" id="appErrorReload" data-action="reload-page">Reload Page</button>
+        <button type="button" class="btn btn-sm" id="appErrorRetry" data-action="retry-load">Retry</button>
+      </div>
     </div>
 
     <main id="mainWorkspace" class="workspace" tabindex="-1">
@@ -796,7 +800,10 @@
 <dialog id="geoPushDialog" class="app-dialog app-dialog-wide" aria-labelledby="geoPushTitle">
   <div class="dialog-panel">
     <div class="dialog-hdr">
-      <h2 id="geoPushTitle">OPNsense Geo-IP Push Preview</h2>
+      <div class="subbar-group" style="gap:8px;">
+        <h2 id="geoPushTitle">OPNsense Geo-IP Push Preview</h2>
+        <span class="badge b-medium" id="geoPushExpBadge" title="Live OPNsense mutations are experimental and require GATEVIEW_ENABLE_LIVE_PUSH=1">Experimental</span>
+      </div>
       <span id="geoPushScopeBadge" class="chip" style="font-weight:600;">Alias Only</span>
     </div>
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12px;">
@@ -1083,7 +1090,10 @@
 <dialog id="stagedPushDialog" class="app-dialog app-dialog-wide" aria-labelledby="stagedPushTitle">
   <div class="dialog-panel">
     <div class="dialog-hdr">
-      <h2 id="stagedPushTitle">Staged OPNsense Push &amp; Rollback</h2>
+      <div class="subbar-group" style="gap:8px;">
+        <h2 id="stagedPushTitle">Staged OPNsense Push &amp; Rollback</h2>
+        <span class="badge b-medium" id="stagedPushExpBadge" title="Live OPNsense rule push is experimental and opt-in via GATEVIEW_ENABLE_LIVE_PUSH=1">Experimental</span>
+      </div>
       <div class="subbar-group">
         <span id="stagedPushStepBadge" class="chip" style="font-weight:600;">Step 1 · Dry-Run Review</span>
         <button type="button" class="btn btn-icon-sm" data-action="close-staged-push" aria-label="Close push modal">×</button>
@@ -1092,6 +1102,9 @@
 
     <!-- Step 1: Dry-Run Review & Pre-Flight Safety Gate -->
     <div id="pushStepReview" class="push-step-wrap">
+      <div id="pushLiveDisabledBox" class="push-override-box hidden" role="status">
+        <strong>Experimental Live Push Disabled:</strong> Live OPNsense mutations are opt-in and disabled by default. Restart Gateview with <code class="mono">GATEVIEW_ENABLE_LIVE_PUSH=1</code> to enable live apply. Dry-run review, safety gate checks, and the copyable API preview below remain available.
+      </div>
       <div class="form-row">
         <label for="pushTargetSelect">OPNsense Fleet Target</label>
         <select id="pushTargetSelect"></select>

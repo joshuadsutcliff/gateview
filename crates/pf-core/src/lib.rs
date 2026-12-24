@@ -1940,4 +1940,219 @@ add action=drop chain=forward comment="Trailing catch-all drop"
             "2026-12-24",
         );
     }
+
+    #[test]
+    fn t40_messy_day1_config_fuzzing_all_8_formats() {
+        let exercise_downstream = |snap: &FirewallSnapshot| {
+            let _ = audit::audit_snapshot(snap);
+            let mat = matrix::build_zone_matrix(snap);
+            let _ = matrix::build_topology_graph(snap, &mat);
+            let hdir = hosts::HostDirectory::from_records(snap.hosts.clone());
+            let _ = exposure::build_exposure_board(snap, &hdir);
+            let _ = consolidate::find_consolidation_candidates(snap);
+            let _ = assertions::evaluate_assertions(snap, &[]);
+        };
+
+        // 1. All 8 formats with UTF-8 BOM + Windows CRLF line endings must parse & evaluate cleanly
+        let bom_crlf_cases: &[(&str, &str, Platform)] = &[
+            ("opnsense.xml", include_str!("../../../fixtures/opnsense-sample.xml"), Platform::OpnSense),
+            ("pfsense.xml", include_str!("../../../fixtures/pfsense-sample.xml"), Platform::PfSense),
+            ("unifi.json", include_str!("../../../fixtures/unifi-zbf-sample.json"), Platform::UniFi),
+            ("mikrotik.rsc", include_str!("../../../fixtures/mikrotik-sample.rsc"), Platform::MikroTik),
+            ("edgerouter.boot", include_str!("../../../fixtures/edgerouter-sample.boot"), Platform::EdgeOs),
+            ("proxmox.fw", include_str!("../../../fixtures/proxmox-sample.fw"), Platform::Proxmox),
+            ("nftables.nft", include_str!("../../../fixtures/nftables-sample.nft"), Platform::Nftables),
+            ("tailscale.hujson", include_str!("../../../fixtures/tailscale-policy-sample.hujson"), Platform::Tailscale),
+        ];
+        for (fname, raw, expected_plat) in bom_crlf_cases {
+            let crlf = format!("\u{feff}{}", raw.replace("\r\n", "\n").replace('\n', "\r\n"));
+            let snap = parse_firewall_config(&crlf, fname, "Day1User", "2026-12-24T00:00:00Z")
+                .unwrap_or_else(|e| panic!("BOM+CRLF failed for {fname}: {e}"));
+            assert_eq!(snap.platform, *expected_plat, "platform mismatch for {fname}");
+            exercise_downstream(&snap);
+        }
+
+        // 2. Direct parse_config_xml with BOM + IPv6 interface/rules + huge 40-VLAN / 400-rule XML
+        let mut huge_xml = String::from("\u{feff}<?xml version=\"1.0\"?>\r\n<opnsense>\r\n<system><hostname>mega-homelab</hostname></system>\r\n<interfaces>\r\n");
+        huge_xml.push_str("<wan><if>igb0</if><enable/><descr>WAN</descr><ipaddr>2001:db8:ffff::1</ipaddr></wan>\r\n");
+        for v in 1..=40u16 {
+            huge_xml.push_str(&format!(
+                "<opt{v}><if>vlan{v}</if><enable/><descr>VLAN_{v}</descr><ipaddr>10.10.{v}.1</ipaddr><subnet>24</subnet></opt{v}>\r\n"
+            ));
+        }
+        huge_xml.push_str("</interfaces>\r\n<filter>\r\n");
+        for i in 1..=400usize {
+            let v = (i % 40) + 1;
+            let fam = if i % 3 == 0 { "inet6" } else { "inet" };
+            let dst = if i % 3 == 0 { "2001:db8:10::/48" } else { "10.10.1.0/24" };
+            huge_xml.push_str(&format!(
+                "<rule><type>pass</type><interface>opt{v}</interface><ipprotocol>{fam}</ipprotocol><protocol>tcp</protocol><source><network>opt{v}</network></source><destination><address>{dst}</address><port>443</port></destination><descr>Rule {i}</descr></rule>\r\n"
+            ));
+        }
+        huge_xml.push_str("</filter>\r\n</opnsense>\r\n");
+        let huge_snap = parse_xml::parse_config_xml(&huge_xml, "xml:mega.xml", "2026-12-24T00:00:00Z")
+            .expect("Huge multi-VLAN IPv6 XML must parse");
+        assert_eq!(huge_snap.interfaces.len(), 41);
+        assert_eq!(huge_snap.rules.len(), 400);
+        // IPv6 address without <subnet> must default to /128, not /32!
+        assert_eq!(
+            huge_snap.interfaces[0].cidr.as_deref(),
+            Some("2001:db8:ffff::1/128")
+        );
+        exercise_downstream(&huge_snap);
+
+        // 3. IPv6 + partial exports across UniFi, MikroTik, EdgeOS, Proxmox, nftables, UFW, Tailscale
+        let partial_cases: &[(&str, &str, Platform)] = &[
+            (
+                "unifi-partial.json",
+                r#"{"firewall_policies":[{"name":"Allow IPv6 Web","action":"ALLOW","ip_version":"ipv6","protocol":"tcp","source":{"zone":"lan","ips":["2001:db8:1::/64"]},"destination":{"zone":"external","port":443}}]}"#,
+                Platform::UniFi,
+            ),
+            (
+                "mikrotik-partial.rsc",
+                "/system identity\r\nset name=rb5009-v6\r\n/ipv6 address\r\nadd address=2001:db8:2::1/64 interface=vlan10\r\n/ipv6 firewall filter\r\nadd chain=forward action=accept in-interface=vlan10 protocol=tcp dst-port=443\r\n",
+                Platform::MikroTik,
+            ),
+            (
+                "edgeos-partial.boot",
+                "firewall {\r\n  ipv6-name WAN6_IN {\r\n    default-action drop\r\n    rule 10 {\r\n      action accept\r\n      protocol tcp\r\n      destination { port 443 }\r\n    }\r\n  }\r\n}\r\n",
+                Platform::EdgeOs,
+            ),
+            (
+                "proxmox-partial.fw",
+                "[OPTIONS]\r\nenable: 1\r\n[RULES]\r\nIN ACCEPT -source 2001:db8::/32 -p tcp -dport 8006\r\n",
+                Platform::Proxmox,
+            ),
+            (
+                "nft-partial.nft",
+                "table ip6 filter {\r\n  chain input {\r\n    type filter hook input priority 0; policy drop;\r\n    ip6 saddr 2001:db8::/32 tcp dport 22 accept\r\n  }\r\n}\r\n",
+                Platform::Nftables,
+            ),
+            (
+                "ufw-tabs-v6.txt",
+                "Status: active\r\nTo\tAction\tFrom\r\n--\t------\t----\r\n443/tcp (v6)\tALLOW IN\t2001:db8::/32\r\n",
+                Platform::Nftables,
+            ),
+            (
+                "tailscale-partial.hujson",
+                "// Partial ACL missing :port on tag selector + IPv6 host\r\n{\"hosts\":{\"v6srv\":\"fd7a:115c:a1e0::1\"},\"acls\":[{\"action\":\"accept\",\"src\":[\"group:ops\"],\"dst\":[\"tag:servers\",\"[fd7a:115c:a1e0::1]:443\"]}]}\r\n",
+                Platform::Tailscale,
+            ),
+        ];
+        for (fname, raw, expected_plat) in partial_cases {
+            let snap = parse_firewall_config(raw, fname, "", "2026-12-24T00:00:00Z")
+                .unwrap_or_else(|e| panic!("Partial/IPv6 case {fname} failed: {e}"));
+            assert_eq!(snap.platform, *expected_plat, "case={fname}");
+            exercise_downstream(&snap);
+            if *fname == "tailscale-partial.hujson" {
+                assert!(
+                    snap.rules.iter().any(|r| r.dst == "tag:servers" && r.dst_port.is_none()),
+                    "Bare tag:servers must not mis-split into target='tag' port='servers'"
+                );
+            }
+        }
+
+        // 4. Empty, corrupt, truncated, mismatched, and deeply nested XML / JSON / EdgeOS must fail cleanly (zero panics)
+        let mut deep_xml = String::new();
+        for _ in 0..160 {
+            deep_xml.push_str("<a>");
+        }
+        for _ in 0..160 {
+            deep_xml.push_str("</a>");
+        }
+        let corrupt_inputs: &[(&str, &str)] = &[
+            ("empty.xml", ""),
+            ("bom-only.txt", "\u{feff}   \r\n\t "),
+            ("truncated.xml", "<opnsense><filter><rule><type>pass</type>"),
+            ("mismatched.xml", "<opnsense><filter></wrong></opnsense>"),
+            ("multiroot.xml", "<opnsense/><pfsense/>"),
+            ("deep.xml", &deep_xml),
+            ("wrongroot.xml", "<html><body>Not a firewall</body></html>"),
+            ("truncated.json", "{\"firewall_policies\": [{\"name\": \"cut"),
+            ("array.json", "[1, 2, 3]"),
+            ("unknown.json", "{\"foo\":\"bar\"}"),
+            ("truncated.hujson", "{\"acls\": [ /* unterminated"),
+            ("unclosed.boot", "firewall {\n  name WAN_IN {\n    rule 10 { action accept\n"),
+            ("garbage.txt", "hello world\nnot a firewall config at all\n\u{1f525}"),
+        ];
+        for (fname, raw) in corrupt_inputs {
+            let err = parse_firewall_config(raw, fname, "", "2026-12-24T00:00:00Z")
+                .expect_err(&format!("Corrupt input {fname} must fail cleanly"));
+            assert!(!err.to_string().is_empty(), "Error for {fname} must be user-facing");
+        }
+    }
+
+    #[test]
+    fn t41_dead_rule_decay_30_60_90_days_reboots_and_sparse_snapshots() {
+        let mk_snap = |ts: &str, evals: u64, packets: u64| FirewallSnapshot {
+            platform: Platform::OpnSense,
+            source: "opnsense-api:10.0.0.1".into(),
+            hostname: "edge-fw".into(),
+            captured_at: ts.into(),
+            interfaces: vec![],
+            aliases: HashMap::new(),
+            nat_rules: vec![],
+            rules: vec![FilterRule {
+                id: "11111111-2222-3333-4444-555555555555".into(),
+                order: 1,
+                enabled: true,
+                floating: false,
+                automatic: false,
+                quick: true,
+                action: RuleAction::Pass,
+                interface: "lan".into(),
+                direction: Direction::In,
+                ip_family: IpFamily::Inet,
+                protocol: "tcp".into(),
+                src: "10.0.10.0/24".into(),
+                src_not: false,
+                src_port: None,
+                dst: "10.0.20.10".into(),
+                dst_not: false,
+                dst_port: Some("8443".into()),
+                gateway: None,
+                log: false,
+                description: "Legacy app".into(),
+                stats: Some(RuleStats {
+                    evaluations: evals,
+                    packets,
+                    bytes: packets * 64,
+                    states: 0,
+                }),
+            }],
+            active_states: None,
+            state_limit: None,
+            hosts: vec![],
+        };
+
+        // 1. Continuous 90-day zero-hit streak across sparse daily/monthly snapshots
+        let hist_90 = vec![
+            mk_snap("2026-01-01T00:00:00Z", 100, 0),
+            mk_snap("2026-01-31T00:00:00Z", 5_000, 0),
+            mk_snap("2026-03-02T00:00:00Z", 12_000, 0),
+            mk_snap("2026-04-01T00:00:00Z", 20_000, 0),
+        ];
+        let act_30 = activity::compute_rule_activity(&hist_90[1], &hist_90[..2]);
+        assert_eq!(act_30[0].decay_days, Some(30));
+        assert!(!act_30[0].reset_detected);
+
+        let act_60 = activity::compute_rule_activity(&hist_90[2], &hist_90[..3]);
+        assert_eq!(act_60[0].decay_days, Some(60));
+
+        let act_90 = activity::compute_rule_activity(&hist_90[3], &hist_90);
+        assert_eq!(act_90[0].decay_days, Some(90));
+        assert_eq!(act_90[0].first_zero_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+
+        // 2. OPNsense reboot on day 60 resets pf evaluations counter -> decay honestly restarts at day 60 (30d, not 90d!)
+        let hist_reboot = vec![
+            mk_snap("2026-01-01T00:00:00Z", 100, 0),
+            mk_snap("2026-02-28T00:00:00Z", 15_000, 0),
+            mk_snap("2026-03-02T00:00:00Z", 50, 0), // reboot happened between Feb 28 and Mar 2
+            mk_snap("2026-04-01T00:00:00Z", 4_000, 0),
+        ];
+        let act_reboot = activity::compute_rule_activity(&hist_reboot[3], &hist_reboot);
+        assert_eq!(act_reboot[0].decay_days, Some(30));
+        assert!(act_reboot[0].reset_detected);
+        assert_eq!(act_reboot[0].first_zero_at.as_deref(), Some("2026-03-02T00:00:00Z"));
+    }
 }

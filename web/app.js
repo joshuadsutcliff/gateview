@@ -46,9 +46,15 @@ let GEO_LOADED_ONCE = false;
 let LAST_FOCUS_BY_DIALOG = new WeakMap();
 let OPEN_MENU_TRIGGER = null;
 let OPEN_POPOVER_TRIGGER = null;
+let SESSION_REDIRECTING = false;
 
 const TAB_KEYS = ['topo', 'matrix', 'sim', 'rules', 'msp', 'geo'];
 window.ACTIVE_TAB = 'topo';
+
+function isLivePushEnabled() {
+  if (BUNDLE && typeof BUNDLE.live_push_enabled === 'boolean') return BUNDLE.live_push_enabled;
+  return (document.querySelector('meta[name="gateview-live-push"]')?.getAttribute('content') || '') === 'enabled';
+}
 
 function csrfHeaders(extra = {}) {
   const token = document.querySelector('meta[name="gateview-csrf"]')?.getAttribute('content') || '';
@@ -68,9 +74,38 @@ async function apiFetch(url, options = {}, timeoutMs = 15000) {
   }
   const res = await fetch(url, opts);
   if (res.status === 401 && !String(url).includes('/api/auth/login')) {
+    if (typeof stopRollbackTimers === 'function') stopRollbackTimers();
     const authMeta = document.querySelector('meta[name="gateview-auth"]')?.getAttribute('content') || '';
-    if (authMeta.includes('token') && window.location.pathname !== '/login') {
-      window.location.assign('/login');
+    if (WHATIF_ACTIVE) {
+      setAppError(
+        'Session expired or server restarted (HTTP 401). Sign in from a new tab to keep your in-memory What-If edits, then click Retry.',
+        authMeta.includes('token') ? 'signin-newtab' : 'reload',
+      );
+    } else if (authMeta.includes('token') && window.location.pathname !== '/login') {
+      if (!SESSION_REDIRECTING) {
+        SESSION_REDIRECTING = true;
+        setAppError('Session expired or server restarted. Redirecting to sign in...', 'signin');
+        window.location.assign('/login?error=expired');
+      }
+    } else {
+      setAppError(
+        'Session expired or reverse-proxy authentication required (HTTP 401). Reload the page to re-authenticate.',
+        'reload',
+      );
+    }
+  } else if (res.status === 403) {
+    try {
+      const peek = await res.clone().text();
+      if (peek.includes('X-Gateview-Token')) {
+        setAppError(
+          WHATIF_ACTIVE
+            ? 'Gateview restarted and rotated its session CSRF token. Export or copy your unsaved What-If edits first. Reloading this page will clear in-memory edits.'
+            : 'Gateview restarted and rotated its session CSRF token. Reload this page to reconnect.',
+          'reload',
+        );
+      }
+    } catch (e) {
+      void e;
     }
   }
   return res;
@@ -116,16 +151,37 @@ function showToast(msg, kind = 'info', durationMs = 4000) {
 }
 window.showToast = showToast;
 
-function setAppError(msg) {
+function setAppError(msg, mode = 'retry') {
   const bar = document.getElementById('appErrorBanner');
   const txt = document.getElementById('appErrorText');
+  const signInBtn = document.getElementById('appErrorSignIn');
+  const reloadBtn = document.getElementById('appErrorReload');
+  const retryBtn = document.getElementById('appErrorRetry');
   if (!bar || !txt) return;
   if (!msg) {
     bar.classList.add('hidden');
     txt.textContent = '';
+    signInBtn?.classList.add('hidden');
+    reloadBtn?.classList.add('hidden');
+    retryBtn?.classList.remove('hidden');
   } else {
     txt.textContent = msg;
     bar.classList.remove('hidden');
+    if (signInBtn) {
+      const showSignIn = mode === 'signin' || mode === 'signin-newtab';
+      signInBtn.classList.toggle('hidden', !showSignIn);
+      if (mode === 'signin-newtab') {
+        signInBtn.setAttribute('target', '_blank');
+        signInBtn.setAttribute('rel', 'noopener noreferrer');
+        signInBtn.textContent = 'Sign In (New Tab)';
+      } else {
+        signInBtn.removeAttribute('target');
+        signInBtn.removeAttribute('rel');
+        signInBtn.textContent = 'Sign In';
+      }
+    }
+    reloadBtn?.classList.toggle('hidden', mode !== 'reload');
+    retryBtn?.classList.toggle('hidden', mode === 'signin');
   }
 }
 
@@ -868,12 +924,6 @@ async function loadCurrent() {
   try {
     const res = await apiFetch(`/api/snapshot?profile=${encodeURIComponent(COMPLIANCE_PROFILE)}`, {}, 15000);
     if (res.status === 401) {
-      const authMeta = document.querySelector('meta[name="gateview-auth"]')?.getAttribute('content') || '';
-      if (authMeta.includes('token')) {
-        window.location.assign('/login');
-        return;
-      }
-      setAppError('Authentication required (HTTP 401).');
       return;
     }
     if (!res.ok) {
@@ -2367,8 +2417,19 @@ function updatePushLiveButtonLock() {
   const btn = document.getElementById('btnPushLiveExec');
   if (!btn) return;
   const resp = STAGED_PUSH_RESP;
+  const liveEnabled = resp ? !!resp.live_push_enabled : isLivePushEnabled();
+  if (!liveEnabled) {
+    btn.disabled = true;
+    btn.title = 'Live OPNsense push is experimental and disabled by default. Restart Gateview with GATEVIEW_ENABLE_LIVE_PUSH=1 to opt in.';
+    const span = btn.querySelector('span');
+    if (span) span.textContent = 'Live Push Disabled (Opt-In)';
+    return;
+  }
   if (!resp || !resp.target_configured || !(resp.plan?.operations || []).length) {
     btn.disabled = true;
+    btn.title = !resp?.target_configured
+      ? 'Configure an OPNsense fleet target in Fleet & Snaps first'
+      : 'No pushable OPNsense MVC operations staged';
     const span = btn.querySelector('span');
     if (span) {
       span.textContent = !resp?.target_configured
@@ -2381,12 +2442,14 @@ function updatePushLiveButtonLock() {
   const acked = !!document.getElementById('pushOverrideAck')?.checked;
   if (blocked && !acked) {
     btn.disabled = true;
+    btn.title = 'Blocked by Pre-Flight Safety Gate';
     const span = btn.querySelector('span');
     if (span) span.textContent = 'Locked by Safety Gate';
   } else {
     btn.disabled = false;
+    btn.title = 'Experimental: press and hold to push staged rules to OPNsense';
     const span = btn.querySelector('span');
-    if (span) span.textContent = blocked ? 'Hold to Override & Push' : 'Hold to Push Live';
+    if (span) span.textContent = blocked ? 'Hold to Override & Push (Exp.)' : 'Hold to Push Live (Experimental)';
   }
 }
 
@@ -2428,6 +2491,11 @@ function renderStagedPushReview(resp) {
   const ops = plan.operations || [];
   const legacy = plan.unsupported_legacy_rules || [];
   const sg = plan.safety_gate || {};
+
+  const disabledBox = document.getElementById('pushLiveDisabledBox');
+  if (disabledBox) {
+    disabledBox.classList.toggle('hidden', !!resp.live_push_enabled);
+  }
 
   // Target hint
   const hintEl = document.getElementById('pushTargetHint');
@@ -2971,7 +3039,7 @@ function renderWhatIfBanner() {
     ? `<button type="button" class="btn btn-sm" id="btnWhatIfStagePush" disabled title="${escHtml(pMeta.label)} is read-only for live push; OPNsense MVC live push only targets OPNsense">Push Live (OPNsense only)</button>`
     : hasExtraAlias
       ? '<button type="button" class="btn btn-sm" id="btnWhatIfStagePush" disabled title="Consolidation preview references a proposed GV_* alias; create the alias on OPNsense before staging a live push">Stage Push (alias required)</button>'
-      : '<button type="button" class="btn btn-sm" id="btnWhatIfStagePush" data-action="whatif-stage-push">Stage OPNsense Push</button>';
+      : '<button type="button" class="btn btn-sm" id="btnWhatIfStagePush" data-action="whatif-stage-push" title="Dry-run review always available; live OPNsense apply is Experimental (requires GATEVIEW_ENABLE_LIVE_PUSH=1)">Stage OPNsense Push <span class="badge b-medium" style="margin-left:4px; font-size:9.5px;">Experimental</span></button>';
   const exportBtn = !pMeta.xmlWrite
     ? `<button type="button" class="btn btn-sm" id="btnWhatIfExportXml" disabled title="${escHtml(pMeta.label)} snapshots are read-only for XML write-back; only OPNsense/pfSense config.xml supports patched XML export">Export Patched XML (read-only)</button>`
     : BUNDLE && BUNDLE.has_raw_xml && !hasExtraAlias
@@ -4744,6 +4812,7 @@ function bindEvents() {
       else if (a === 'test-alert') testAlertWebhook();
       else if (a === 'gitops-run') runGitOpsNow();
       else if (a === 'auth-logout') logoutSession();
+      else if (a === 'reload-page') window.location.reload();
       else if (a === 'run-diff') runDiff();
       else if (a === 'geo-poll') toggleGeoPoll();
       else if (a === 'geo-spin') toggleGlobeSpin();

@@ -651,6 +651,23 @@ impl AuthConfig {
         ct_eq_32(&expected, &sig_arr)
     }
 
+    pub fn has_session_cookie(&self, headers: &HeaderMap) -> bool {
+        for hdr in headers.get_all(header::COOKIE) {
+            let Ok(raw) = hdr.to_str() else {
+                continue;
+            };
+            for pair in raw.split(';') {
+                if let Some((k, v)) = pair.trim().split_once('=')
+                    && k.trim() == SESSION_COOKIE_NAME
+                    && !v.trim().is_empty()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn verify_session_cookie(&self, headers: &HeaderMap, now_secs: u64) -> bool {
         if self.auth_token.is_none() {
             return false;
@@ -702,6 +719,9 @@ pub fn render_login_html(error_code: Option<&str>) -> String {
     let err_html = match error_code {
         Some("invalid") => {
             r#"<div class="login-err" role="alert">Invalid access token. Please try again.</div>"#
+        }
+        Some("expired") => {
+            r#"<div class="login-err" role="alert">Your session expired or the server restarted. Sign in again to continue.</div>"#
         }
         Some("disabled") => {
             r#"<div class="login-err" role="alert">Token sign-in is disabled on this server. Authenticate via the configured reverse proxy.</div>"#

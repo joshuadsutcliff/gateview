@@ -2,66 +2,50 @@
 
 ## Environment Variables
 
-| Variable | Default | Description |
+| Variable | Default | Purpose |
 |---|---|---|
-| `GATEVIEW_BIND` | `127.0.0.1:8787` | Socket address for the local HTTP server |
-| `GATEVIEW_NO_BROWSER` | unset | Set to `1` to disable automatic browser launch |
-| `GATEVIEW_DATA_DIR` | `~/.local/share/gateview` | Directory for `gateview.db` and migration backups |
-| `GATEVIEW_GEOIP_MMDB` | unset | Explicit path to MaxMind `GeoLite2-Country.mmdb` |
-| `GATEVIEW_OPNSENSE_URL` | unset | Optional OPNsense URL seeded into fleet targets on startup |
-| `GATEVIEW_API_KEY_FILE` | `~/.config/gateview/opnsense.key` | Default API key file paired with `GATEVIEW_OPNSENSE_URL` |
+| `GATEVIEW_BIND` | `127.0.0.1:8787` | Listen address and port (non-loopback requires auth) |
+| `GATEVIEW_AUTH_TOKEN` | unset | Shared secret (16+ chars recommended) enabling Bearer and `/login` cookie auth |
+| `GATEVIEW_TRUST_PROXY_USER_HEADER` | unset | Trusted reverse-proxy user header (e.g. `Tailscale-User-Login` or `Remote-User`) |
+| `GATEVIEW_ENABLE_LIVE_PUSH` | unset | Set to `1` to opt into Experimental live OPNsense rule and Geo-IP push |
+| `GATEVIEW_NO_BROWSER` | unset | Set to `1` to run headless without opening a browser |
+| `GATEVIEW_DATA_DIR` | `~/.local/share/gateview` | SQLite database directory (`%USERPROFILE%\.local\share\gateview` on Windows) |
+| `GATEVIEW_GITOPS_DIR` | `<data_dir>/gitops` | Confined root directory for sanitized Git-Ops drift repositories |
+| `GATEVIEW_GEOIP_MMDB` | unset | Optional path to local MaxMind `GeoLite2-Country.mmdb` |
+| `GATEVIEW_OPNSENSE_URL` | unset | Optional default OPNsense URL seeded on startup |
+| `GATEVIEW_API_KEY_FILE` | `~/.config/gateview/opnsense.key` | Default OPNsense key file inside `~/.config/gateview/` |
 
-## Local HTTP API Routes
+## CLI Flags (`--mcp`)
 
-All mutating routes (`POST`, `PUT`, `DELETE`) require the `X-Gateview-Token` header from `<meta name="gateview-csrf">`.
+```text
+gateview [--mcp [--snapshot-config <path> | --snapshot-xml <path>] [--db <path>]]
+```
 
-- `GET /api/snapshot?profile=<standard|cyber_insurance|cis|pci_dss>`: Active snapshot, audit report, zone matrix, and topology graph
-- `POST /api/upload-xml`: Upload OPNsense or pfSense `config.xml` (up to 32 MB)
-- `POST /api/connect-opnsense`: Sync live OPNsense REST API snapshot
-- `POST /api/simulate`: Run FreeBSD `pf` packet trace
-- `POST /api/whatif`: Compute in-memory rule edit score and matrix delta
-- `POST /api/xml/export`: Export lossless patched `config.xml` with anti-lockout warnings
-- `GET /api/live/traffic` (and `/api/geoip/traffic`): Live OPNsense filter logs or `?demo=1` RFC 5737 traffic
-- `GET|PUT /api/geoip/blocklist`, `POST /api/geoip/push-opnsense`: Manage staged Geo-IP countries and push `Gateview_GeoIP_Block`
-- `GET /api/snapshots`, `POST /api/snapshots/{id}/select`, `DELETE /api/snapshots/{id}`, `GET /api/diff`: Snapshot history and diff engine
-- `GET|POST /api/targets`, `POST /api/targets/sync-all`, `POST /api/targets/{id}/sync`, `DELETE /api/targets/{id}`: MSP fleet targets
-- `GET|POST /api/acceptances`, `DELETE /api/acceptances/{id}`: Risk acceptances
-- `GET|PUT /api/alerts/config`, `POST /api/alerts/test`: Drift alert webhooks
-- `GET /api/export/markdown`, `GET /api/export/report`: Markdown and printable HTML reports
+## HTTP API Endpoints
 
-## Building from Source
+Mutating routes (`POST`, `PUT`, `DELETE`) require `X-Gateview-Token`.
 
-Requires Rust Edition 2024 (`rustc >= 1.85`).
+- `GET /api/health`: Unauthenticated health probe (`{"status":"ok","version":"0.9.0"}`)
+- `GET /login`, `POST /api/auth/login`, `POST /api/auth/logout`: Auth session lifecycle
+- `GET /api/snapshot`, `POST /api/upload-config` (and `/api/upload-xml`), `POST /api/connect-opnsense`: Snapshot ingestion and workspace bundle
+- `POST /api/simulate`, `POST /api/whatif`, `POST /api/xml/export`: Packet trace, What-If simulation, lossless XML export
+- `GET|POST /api/assertions`, `PUT|DELETE /api/assertions/{id}`, `POST /api/assertions/run`, `POST /api/assertions/import`: Policy Assertions
+- `GET /api/hosts`, `POST /api/hosts/import`, `DELETE /api/hosts/{ip}`: DNS/DHCP Host Directory
+- `POST /api/whatif/push-plan`, `POST /api/whatif/push-apply`, `POST /api/whatif/push-confirm`, `POST /api/whatif/push-probe`, `GET /api/push-audit`: Staged OPNsense push and rollback audit
+- `GET|PUT /api/gitops/config`, `POST /api/gitops/run`: Sanitized Git-Ops drift backups
+- `GET /api/live/traffic`, `GET|PUT /api/geoip/blocklist`, `POST /api/geoip/push-opnsense`: Geo-IP live logs and staging
+- `GET /api/snapshots`, `POST /api/snapshots/{id}/select`, `DELETE /api/snapshots/{id}`, `GET /api/diff`: Snapshot history and diffing
+- `GET|POST /api/targets`, `POST /api/targets/sync-all`, `POST /api/targets/{id}/sync`, `DELETE /api/targets/{id}`: MSP fleet
+- `GET|POST /api/acceptances`, `DELETE /api/acceptances/{id}`, `GET|PUT /api/alerts/config`, `POST /api/alerts/test`: Risk acceptances and webhooks
+- `GET /api/export/markdown`, `GET /api/export/report`: Audit briefs and printable HTML reports
+
+## Building and Testing from Source
+
+Requires Rust Edition 2024 (`rustc >= 1.85`):
 
 ```bash
 git clone https://github.com/joshuadsutcliff/gateview.git
 cd gateview
-
-# Run the full test suite (33 tests across pf-core and gateview-server)
-cargo test --workspace --no-fail-fast
-
-# Build optimized release binary
+cargo test --workspace --no-fail-fast   # 102 automated tests
 cargo build --release -p gateview-server
-
-# Run locally
-./target/release/gateview-server
-```
-
-### Cross-Compiling Portable Binaries (macOS Host)
-
-```bash
-# macOS Universal (Apple Silicon + Intel)
-cargo build --release --target aarch64-apple-darwin -p gateview-server
-cargo build --release --target x86_64-apple-darwin -p gateview-server
-lipo -create \
-  target/aarch64-apple-darwin/release/gateview-server \
-  target/x86_64-apple-darwin/release/gateview-server \
-  -output dist/gateview-macos-universal
-
-# Windows x64 (using Homebrew mingw-w64)
-CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
-AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar \
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-RUSTFLAGS="-C link-arg=-static-libgcc -C link-arg=-Wl,-Bstatic -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic" \
-cargo build --release --target x86_64-pc-windows-gnu -p gateview-server
 ```

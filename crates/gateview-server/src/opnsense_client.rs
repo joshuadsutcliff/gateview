@@ -25,6 +25,8 @@ pub fn http_client(insecure_tls: bool) -> Result<&'static reqwest::Client, Strin
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(4)
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))
     });
@@ -801,12 +803,32 @@ async fn fetch_live_filter_uuids(
 ///   compensates newly created rules via `delRule/{uuid}`.
 /// - Supports both `savepoint` -> `apply/{rev}` (OPNsense <= 26.1) and direct
 ///   `apply` returning `rollback_revision`.
+#[allow(dead_code)]
 pub async fn execute_filter_push_batch(
     base_url: &str,
     api_key: &str,
     api_secret: &str,
     insecure_tls: bool,
     operations: &[PushOperation],
+) -> Result<OpnsensePushApplyOutcome, Box<OpnsenseBatchFailure>> {
+    execute_filter_push_batch_with_apply_timeout(
+        base_url,
+        api_key,
+        api_secret,
+        insecure_tls,
+        operations,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+pub async fn execute_filter_push_batch_with_apply_timeout(
+    base_url: &str,
+    api_key: &str,
+    api_secret: &str,
+    insecure_tls: bool,
+    operations: &[PushOperation],
+    apply_timeout: Duration,
 ) -> Result<OpnsensePushApplyOutcome, Box<OpnsenseBatchFailure>> {
     let base = validate_target_url(base_url).map_err(|e| {
         Box::new(OpnsenseBatchFailure {
@@ -1147,10 +1169,28 @@ pub async fn execute_filter_push_batch(
         &auth_hdr,
         &serde_json::json!({}),
         insecure_tls,
-        Some(Duration::from_secs(15)),
+        Some(apply_timeout),
     )
     .await
-    {
+    .and_then(|(code, val)| {
+        // Reject empty, null, or field-less HTTP 200 bodies on /apply (e.g. proxy truncation)
+        // as outcome_unknown instead of misclassifying them as direct-apply confirmation.
+        let has_non_empty_str = |key: &str| {
+            val.get(key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        let has_apply_signal = has_non_empty_str("status")
+            || has_non_empty_str("result")
+            || extract_revision(&val).is_some();
+        if !has_apply_signal {
+            Err(format!(
+                "Empty or unrecognized JSON response from {apply_url} (missing non-empty status/result/revision)"
+            ))
+        } else {
+            Ok((code, val))
+        }
+    }) {
         Ok(v) => v,
         Err(e) => {
             let mut cleanup_warnings = vec![

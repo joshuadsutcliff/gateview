@@ -3,12 +3,15 @@
 **Get Started**
 - [Installation](Installation)
 - [Getting Started](Getting-Started)
+- [Multi-Vendor Configs](Multi-Vendor-Configs)
+- [Docker and Git-Ops](Docker-and-GitOps)
 - [Configuration and Build](Configuration-and-Build)
 
 **Workspace Guides**
 - [Topology Studio](Topology-Studio)
 - [Zone Matrix and Packet Tester](Zone-Matrix-and-Packet-Tester)
 - [Compliance and What-If](Compliance-and-What-If)
+- [Policy Assertions and MCP](Policy-Assertions-and-MCP)
 - [Lossless XML Writeback](Lossless-XML-Writeback)
 - [Geo-IP and Live Traffic](Geo-IP-and-Live-Traffic)
 - [MSP Fleet and Alerts](MSP-Fleet-and-Alerts)

@@ -44,8 +44,11 @@ impl XmlNode {
     }
 }
 
+const MAX_XML_DEPTH: usize = 128;
+
 fn parse_dom(xml: &str) -> Result<XmlNode, ParseError> {
-    let mut reader = Reader::from_str(xml);
+    let clean = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let mut reader = Reader::from_str(clean);
     reader.config_mut().trim_text(false);
     let mut stack: Vec<XmlNode> = Vec::new();
     let mut root: Option<XmlNode> = None;
@@ -53,6 +56,16 @@ fn parse_dom(xml: &str) -> Result<XmlNode, ParseError> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(ParseError::Xml(format!(
+                        "XML nesting exceeds maximum depth ({MAX_XML_DEPTH})"
+                    )));
+                }
+                if stack.is_empty() && root.is_some() {
+                    return Err(ParseError::Xml(
+                        "Multiple top-level XML root elements".to_string(),
+                    ));
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 let mut attrs = HashMap::new();
                 for a in e.attributes().flatten() {
@@ -68,6 +81,11 @@ fn parse_dom(xml: &str) -> Result<XmlNode, ParseError> {
                 });
             }
             Ok(Event::Empty(e)) => {
+                if stack.is_empty() && root.is_some() {
+                    return Err(ParseError::Xml(
+                        "Multiple top-level XML root elements".to_string(),
+                    ));
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 let mut attrs = HashMap::new();
                 for a in e.attributes().flatten() {
@@ -98,19 +116,36 @@ fn parse_dom(xml: &str) -> Result<XmlNode, ParseError> {
                     top.text.push_str(&String::from_utf8_lossy(e.as_ref()));
                 }
             }
-            Ok(Event::End(_)) => {
-                if let Some(node) = stack.pop() {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
-                    } else {
-                        root = Some(node);
-                    }
+            Ok(Event::End(e)) => {
+                let end_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let Some(node) = stack.pop() else {
+                    return Err(ParseError::Xml(format!(
+                        "Unexpected closing XML tag </{end_name}>"
+                    )));
+                };
+                if node.name != end_name {
+                    return Err(ParseError::Xml(format!(
+                        "Mismatched closing XML tag </{end_name}> (expected </{}>)",
+                        node.name
+                    )));
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(node);
+                } else {
+                    root = Some(node);
                 }
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(ParseError::Xml(e.to_string())),
             _ => {}
         }
+    }
+
+    if let Some(unclosed) = stack.last() {
+        return Err(ParseError::Xml(format!(
+            "Unexpected EOF: unclosed XML element <{}>",
+            unclosed.name
+        )));
     }
 
     root.ok_or(ParseError::UnsupportedRoot)
@@ -162,9 +197,13 @@ pub fn parse_config_xml(xml: &str, source_label: &str, captured_at: &str) -> Res
                 (Some(ip), Some(prefix)) if ip.parse::<std::net::IpAddr>().is_ok() => {
                     (Some(ip.to_string()), Some(format!("{ip}/{prefix}")))
                 }
-                (Some(ip), None) if ip.parse::<std::net::IpAddr>().is_ok() => {
-                    (Some(ip.to_string()), Some(format!("{ip}/32")))
-                }
+                (Some(ip), None) => match ip.parse::<std::net::IpAddr>() {
+                    Ok(parsed) => {
+                        let def_prefix = if parsed.is_ipv6() { 128 } else { 32 };
+                        (Some(ip.to_string()), Some(format!("{ip}/{def_prefix}")))
+                    }
+                    Err(_) => (None, None),
+                },
                 _ => (None, None),
             };
             let vlan_tag = vlan_tags.get(&device).copied();

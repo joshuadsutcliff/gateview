@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use pf_core::assertions::{ExpectedAction, PolicyAssertion};
 use pf_core::hosts::{HostRecord, HostSource, normalize_ip, validate_host_record};
 use pf_core::model::{FirewallSnapshot, RiskAcceptance};
@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const TARGET_SCHEMA_VERSION: i64 = 5;
+pub const DEFAULT_MAX_SNAPSHOTS_PER_HOST: usize = 180;
+pub const DEFAULT_MAX_PUSH_AUDIT_ROWS: usize = 1000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotSummary {
@@ -162,7 +164,7 @@ impl SnapshotDb {
         }
         let mut conn = Connection::open(db_path)
             .map_err(|e| format!("SQLite open failed ({}): {e}", db_path.display()))?;
-        let _ = conn.busy_timeout(Duration::from_millis(2500));
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
         init_and_migrate(&mut conn, Some(db_path))?;
         Ok(Self { conn })
     }
@@ -238,6 +240,340 @@ impl SnapshotDb {
         }
     }
 
+    pub fn get_snapshot_client_name(&self, id: i64) -> Result<Option<String>, String> {
+        if !self.table_exists("snapshots")? {
+            return Ok(None);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT client_name FROM snapshots WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![id]).map_err(|e| e.to_string())?;
+        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            Ok(Some(row.get::<_, String>(0).map_err(|e| e.to_string())?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn update_snapshot_in_place(&self, id: i64, snap: &FirewallSnapshot) -> Result<bool, String> {
+        let json = serde_json::to_string(snap).map_err(|e| e.to_string())?;
+        let platform = format!("{:?}", snap.platform).to_lowercase();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE snapshots
+                 SET hostname = ?1, platform = ?2, source = ?3, captured_at = ?4,
+                     rule_count = ?5, iface_count = ?6, payload_json = ?7
+                 WHERE id = ?8",
+                params![
+                    snap.hostname,
+                    platform,
+                    snap.source,
+                    snap.captured_at,
+                    snap.rules.len() as i64,
+                    snap.interfaces.len() as i64,
+                    json,
+                    id
+                ],
+            )
+            .map_err(|e| format!("SQLite snapshot in-place update failed: {e}"))?;
+        Ok(affected > 0)
+    }
+
+    /// Returns true if `id` is the newest snapshot row (by `captured_at DESC, id DESC`) for `hostname`.
+    pub fn is_latest_snapshot_for_host(&self, hostname: &str, id: i64) -> Result<bool, String> {
+        if !self.table_exists("snapshots")? {
+            return Ok(false);
+        }
+        let latest: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM snapshots
+                 WHERE LOWER(hostname) = LOWER(?1)
+                 ORDER BY captured_at DESC, id DESC
+                 LIMIT 1",
+                params![hostname.trim()],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(latest == Some(id))
+    }
+
+    /// Returns true if there is at least one earlier stat-bearing OPNsense API snapshot for `hostname`
+    /// distinct from `exclude_id`, ensuring in-place coalescing never erases the baseline anchor.
+    pub fn has_earlier_stat_api_snapshot_for_host(
+        &self,
+        hostname: &str,
+        exclude_id: i64,
+    ) -> Result<bool, String> {
+        if !self.table_exists("snapshots")? {
+            return Ok(false);
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT payload_json FROM snapshots
+                 WHERE LOWER(hostname) = LOWER(?1)
+                   AND id != ?2
+                   AND raw_xml IS NULL
+                   AND source LIKE 'opnsense-api:%'
+                 ORDER BY captured_at DESC, id DESC
+                 LIMIT 5",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![hostname.trim(), exclude_id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            if let Ok(json) = r
+                && let Ok(snap) = serde_json::from_str::<FirewallSnapshot>(&json)
+                && snap.rules.iter().any(|rule| rule.stats.is_some())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Raw JSON string variant of `list_snapshots_for_host` so callers can deserialize outside the DB mutex.
+    pub fn list_snapshot_jsons_for_host(
+        &self,
+        hostname: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, String> {
+        if !self.table_exists("snapshots")? {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 500) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT payload_json FROM snapshots
+                 WHERE LOWER(hostname) = LOWER(?1)
+                 ORDER BY captured_at DESC, id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![hostname.trim(), lim], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for json in rows.flatten() {
+            out.push(json);
+        }
+        Ok(out)
+    }
+
+    /// Bounded retention for scheduled API snapshots (`raw_xml IS NULL AND source LIKE 'opnsense-api:%'`).
+    /// Keeps the newest `max_per_host` auto-polled snapshots per host and NEVER deletes `active_id`,
+    /// manual XML uploads, or any snapshot referenced by `targets.last_snapshot_id`.
+    pub fn prune_old_auto_snapshots(
+        &self,
+        max_per_host: usize,
+        active_id: i64,
+    ) -> Result<usize, String> {
+        if !self.table_exists("snapshots")? {
+            return Ok(0);
+        }
+        let cap = max_per_host.max(10);
+        let mut protected: HashSet<i64> = HashSet::new();
+        if active_id > 0 {
+            protected.insert(active_id);
+        }
+        if self.table_exists("targets")? {
+            let mut tstmt = self
+                .conn
+                .prepare("SELECT last_snapshot_id FROM targets WHERE last_snapshot_id IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let trows = tstmt
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            for r in trows.flatten() {
+                protected.insert(r);
+            }
+        }
+
+        let mut hosts_stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT LOWER(hostname) FROM snapshots
+                 WHERE raw_xml IS NULL AND source LIKE 'opnsense-api:%'",
+            )
+            .map_err(|e| e.to_string())?;
+        let hosts: Vec<String> = hosts_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+
+        let mut deleted_total = 0usize;
+        for host in hosts {
+            let mut id_stmt = self
+                .conn
+                .prepare(
+                    "SELECT id FROM snapshots
+                     WHERE LOWER(hostname) = ?1
+                       AND raw_xml IS NULL
+                       AND source LIKE 'opnsense-api:%'
+                     ORDER BY captured_at DESC, id DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let ids: Vec<i64> = id_stmt
+                .query_map(params![host], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            if ids.len() <= cap {
+                continue;
+            }
+            for &old_id in &ids[cap..] {
+                if protected.contains(&old_id) {
+                    continue;
+                }
+                let n = self
+                    .conn
+                    .execute("DELETE FROM snapshots WHERE id = ?1", params![old_id])
+                    .map_err(|e| e.to_string())?;
+                deleted_total += n;
+            }
+        }
+        Ok(deleted_total)
+    }
+
+    /// Caps terminal `push_audit_log` rows to `max_rows` newest entries while never deleting
+    /// active `pending` or `applied` audit rows.
+    pub fn prune_old_push_audit_rows(&self, max_rows: usize) -> Result<usize, String> {
+        if !self.table_exists("push_audit_log")? {
+            return Ok(0);
+        }
+        let cap = max_rows.max(50) as i64;
+        let deleted = self
+            .conn
+            .execute(
+                "DELETE FROM push_audit_log
+                 WHERE mode NOT IN ('pending', 'applied')
+                   AND id NOT IN (
+                       SELECT id FROM push_audit_log ORDER BY id DESC LIMIT ?1
+                   )",
+                params![cap],
+            )
+            .map_err(|e| format!("Failed pruning push_audit_log: {e}"))?;
+        Ok(deleted)
+    }
+
+    /// Reconciles `applied` push_audit_log rows whose RFC3339 `expires_at` is past `now - grace_secs`
+    /// and that are not actively confirming in memory. Parses timestamps in Rust to avoid SQLite
+    /// ASCII ordering mismatches between `+00:00` and `Z`.
+    pub fn reconcile_expired_applied_pushes(
+        &self,
+        active_confirming_ids: &HashSet<i64>,
+        grace_secs: i64,
+    ) -> Result<usize, String> {
+        if !self.table_exists("push_audit_log")? {
+            return Ok(0);
+        }
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::seconds(grace_secs.max(0));
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, rollback_revision, expires_at FROM push_audit_log
+                 WHERE mode = 'applied' AND expires_at IS NOT NULL",
+            )
+            .map_err(|e| format!("Failed querying expired applied pushes: {e}"))?;
+        let candidates: Vec<(i64, Option<String>, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+
+        let mut updated = 0usize;
+        let now_iso = now.to_rfc3339();
+        for (id, rev, exp_str) in candidates {
+            if active_confirming_ids.contains(&id) {
+                continue;
+            }
+            let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_str.trim()) else {
+                continue;
+            };
+            if exp_dt.with_timezone(&Utc) <= cutoff {
+                let n = self
+                    .conn
+                    .execute(
+                        "UPDATE push_audit_log
+                         SET mode = 'expired_unverified',
+                             detail = 'Confirmation window expired without confirmation; remote rollback was not independently verified. Re-sync firewall to confirm state.',
+                             updated_at = ?1
+                         WHERE id = ?2 AND mode = 'applied'",
+                        params![now_iso, id],
+                    )
+                    .map_err(|e| format!("Failed reconciling expired push #{id}: {e}"))?;
+                let _ = rev;
+                updated += n;
+            }
+        }
+        // Also reconcile stale `pending` rows older than 10 minutes (e.g. detached worker panic
+        // after client abort) so they cannot linger indefinitely across weeks of uptime.
+        let pending_cutoff = now - chrono::Duration::seconds(600);
+        let mut p_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, timestamp FROM push_audit_log WHERE mode = 'pending'",
+            )
+            .map_err(|e| format!("Failed querying stale pending pushes: {e}"))?;
+        let pending_candidates: Vec<(i64, String)> = p_stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        for (id, created_str) in pending_candidates {
+            if active_confirming_ids.contains(&id) {
+                continue;
+            }
+            let Ok(created_dt) = DateTime::parse_from_rfc3339(created_str.trim()) else {
+                continue;
+            };
+            if created_dt.with_timezone(&Utc) <= pending_cutoff {
+                let n = self
+                    .conn
+                    .execute(
+                        "UPDATE push_audit_log
+                         SET mode = 'outcome_unknown',
+                             detail = 'Stale pending push exceeded 10-minute grace window without completing. Re-sync firewall to confirm state.',
+                             updated_at = ?1
+                         WHERE id = ?2 AND mode = 'pending'",
+                        params![now_iso, id],
+                    )
+                    .map_err(|e| format!("Failed reconciling stale pending push #{id}: {e}"))?;
+                updated += n;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Runs lightweight SQLite planner optimization and checkpoints WAL cleanly if WAL mode is active.
+    pub fn run_maintenance(&self) {
+        let _ = self.conn.execute_batch("PRAGMA optimize;");
+        let mode: Option<String> = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .ok();
+        if mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("wal"))
+        {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
     pub fn list(&self) -> Result<Vec<SnapshotSummary>, String> {
         if !self.table_exists("snapshots")? {
             return Ok(Vec::new());
@@ -298,6 +634,7 @@ impl SnapshotDb {
 
     /// Loads historical snapshots for a specific firewall hostname ordered newest-first by
     /// `captured_at` (with `id` tie-breaker). Dedicated query avoids `list()`'s global LIMIT 200.
+    #[allow(dead_code)]
     pub fn list_snapshots_for_host(
         &self,
         hostname: &str,
@@ -1456,6 +1793,14 @@ fn init_and_migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(),
             .map_err(|e| format!("Failed committing schema migration v5: {e}"))?;
     }
 
+    // Idempotent expression index matching `list_snapshots_for_host` (`WHERE LOWER(hostname) = LOWER(?1)`).
+    // Safe on every read-write open without bumping TARGET_SCHEMA_VERSION past 5.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_snapshots_host_captured
+         ON snapshots (LOWER(hostname), captured_at DESC, id DESC);",
+    )
+    .map_err(|e| format!("Failed ensuring SQLite snapshot host index: {e}"))?;
+
     Ok(())
 }
 
@@ -2297,5 +2642,222 @@ mod tests {
         assert!(ro5.save_gitops_settings(&GitOpsSettings::default()).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_v050_schema_v1_full_upgrade_v1_to_v5_with_v050_json_and_zero_data_loss() {
+        let dir = temp_test_dir("real-v050");
+        let db_path = dir.join("gateview.db");
+
+        // Exact v0.5.0 payload_json format (NO `hosts` field!) and all 6 v0.5.0 tables populated.
+        let v050_payload_json = r#"{
+            "platform": "opnsense",
+            "hostname": "prod-fw01.lab",
+            "source": "xml:config-v050.xml",
+            "captured_at": "2026-12-22T18:00:00Z",
+            "interfaces": [
+                {"id":"wan","name":"WAN","device":"igb0","enabled":true,"cidr":"198.51.100.1/24","ip_address":"198.51.100.1","vlan_tag":null,"status":"up"},
+                {"id":"lan","name":"LAN","device":"igb1","enabled":true,"cidr":"10.10.10.1/24","ip_address":"10.10.10.1","vlan_tag":null,"status":"up"}
+            ],
+            "aliases": {},
+            "nat_rules": [],
+            "rules": [
+                {"id":"rule-1","order":1,"enabled":true,"floating":false,"automatic":false,"quick":true,"action":"pass","interface":"lan","direction":"in","ip_family":"inet","protocol":"any","src":"lan","src_not":false,"src_port":null,"dst":"any","dst_not":false,"dst_port":null,"gateway":null,"log":false,"description":"LAN out","stats":null}
+            ],
+            "active_states": 42,
+            "state_limit": 100000
+        }"#;
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+                CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_name TEXT NOT NULL DEFAULT '',
+                    hostname TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    rule_count INTEGER NOT NULL,
+                    iface_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    raw_xml TEXT
+                );
+                CREATE TABLE targets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_name TEXT NOT NULL,
+                    site_name TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL,
+                    key_file TEXT NOT NULL,
+                    insecure_tls INTEGER NOT NULL DEFAULT 0,
+                    poll_interval_mins INTEGER NOT NULL DEFAULT 0,
+                    tags TEXT NOT NULL DEFAULT '',
+                    last_sync_at TEXT,
+                    last_snapshot_id INTEGER,
+                    last_score INTEGER,
+                    last_findings INTEGER,
+                    drift_status TEXT NOT NULL DEFAULT 'never',
+                    drift_summary TEXT NOT NULL DEFAULT '',
+                    last_error TEXT
+                );
+                CREATE TABLE risk_acceptances (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    hostname TEXT NOT NULL DEFAULT '',
+                    rule_id TEXT NOT NULL,
+                    finding_code TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    accepted_by TEXT NOT NULL DEFAULT 'admin',
+                    expires_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE alert_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    webhook_url TEXT NOT NULL DEFAULT '',
+                    webhook_type TEXT NOT NULL DEFAULT 'ntfy',
+                    alert_on_drift INTEGER NOT NULL DEFAULT 1,
+                    alert_on_high_finding INTEGER NOT NULL DEFAULT 1,
+                    enabled INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE geoip_blocklist (country_code TEXT PRIMARY KEY);
+                INSERT INTO schema_migrations VALUES (1, 'initial_schema_v1', '2026-12-22T18:00:00Z');
+                INSERT INTO targets (client_name, site_name, url, key_file, insecure_tls, poll_interval_mins, tags, last_sync_at, last_snapshot_id, last_score, last_findings, drift_status, drift_summary)
+                VALUES ('Homelab', 'Edge', 'https://10.10.10.1', '~/.config/gateview/opn.txt', 1, 60, 'opnsense', '2026-12-22T18:00:00Z', 1, 92, 1, 'clean', 'Baseline');
+                INSERT INTO risk_acceptances (hostname, rule_id, finding_code, reason, accepted_by, expires_at, created_at)
+                VALUES ('prod-fw01.lab', 'rule-1', 'BROAD_ALLOW_ANY', 'Intentional LAN egress', 'josh', '2028-01-01', '2026-12-22T18:00:00Z');
+                INSERT INTO alert_settings (id, webhook_url, webhook_type, alert_on_drift, alert_on_high_finding, enabled)
+                VALUES (1, 'https://ntfy.sh/test-topic', 'ntfy', 1, 1, 1);
+                INSERT INTO geoip_blocklist VALUES ('RU'), ('KP');
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (client_name, hostname, platform, source, captured_at, rule_count, iface_count, payload_json, raw_xml)
+                 VALUES ('Homelab', 'prod-fw01.lab', 'opnsense', 'xml:config-v050.xml', '2026-12-22T18:00:00Z', 1, 2, ?1, '<opnsense/>')",
+                params![v050_payload_json],
+            )
+            .unwrap();
+        }
+
+        let upgraded = SnapshotDb::open_at(&db_path).expect("v0.5.0 -> v0.9.0 upgrade");
+        let bak_path = dir.join("gateview.db.v1.bak");
+        assert!(bak_path.exists(), "must create atomic gateview.db.v1.bak");
+        assert!(std::fs::metadata(&bak_path).unwrap().len() > 0);
+        assert!(!dir.join("gateview.db.v1.bak.tmp").exists());
+
+        let ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+        let migs: Vec<i64> = upgraded
+            .conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(migs, vec![1, 2, 3, 4, 5]);
+
+        // Zero data loss across all pre-existing v0.5.0 tables + v0.5.0 JSON deserializes cleanly
+        let snaps = upgraded.list().unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].hostname, "prod-fw01.lab");
+        let loaded_snap = upgraded.get(snaps[0].id).unwrap().expect("v0.5.0 snapshot deserializes");
+        assert_eq!(loaded_snap.rules.len(), 1);
+        assert!(loaded_snap.hosts.is_empty(), "missing hosts field defaults to empty vec");
+        assert_eq!(upgraded.get_raw_xml(snaps[0].id).unwrap().as_deref(), Some("<opnsense/>"));
+        assert_eq!(upgraded.list_targets().unwrap().len(), 1);
+        assert_eq!(upgraded.list_acceptances().unwrap().len(), 1);
+        assert!(upgraded.get_alert_settings().unwrap().enabled);
+        assert_eq!(upgraded.get_geoip_blocklist().unwrap(), vec!["KP", "RU"]);
+
+        // All new v2..v5 tables are ready and operational
+        assert!(upgraded.list_assertions().unwrap().is_empty());
+        assert!(upgraded.list_hosts().unwrap().is_empty());
+        assert!(upgraded.list_push_audit(10).unwrap().is_empty());
+        assert!(!upgraded.get_gitops_settings().unwrap().enabled);
+
+        // Expression index exists
+        let has_idx: i64 = upgraded
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_snapshots_host_captured'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_idx, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_retention_preserves_active_targets_manual_xml_and_caps_push_audit() {
+        let db = SnapshotDb::open_in_memory().unwrap();
+        // Insert 1 manual XML snapshot (must never be pruned)
+        let mut xml_snap = sample_snapshot();
+        xml_snap.source = "xml:manual.xml".into();
+        xml_snap.captured_at = "2026-01-01T00:00:00Z".into();
+        let manual_id = db.insert_with_xml(&xml_snap, "Lab", Some("<opnsense/>")).unwrap();
+
+        // Insert 25 auto-polled API snapshots
+        let mut api_ids = Vec::new();
+        for day in 1..=25u32 {
+            let mut s = sample_snapshot();
+            s.source = "opnsense-api:10.0.0.1".into();
+            s.captured_at = format!("2026-02-{day:02}T00:00:00Z");
+            api_ids.push(db.insert(&s, "Lab").unwrap());
+        }
+        // Protect oldest API snapshot via target.last_snapshot_id and second-oldest via active_id
+        let tid = db
+            .insert_target("Lab", "HQ", "https://10.0.0.1", "/tmp/k", false, 60, "")
+            .unwrap();
+        db.update_target_sync(tid, "2026-02-01T00:00:00Z", api_ids[0], 90, 0, "clean", "")
+            .unwrap();
+        let active_id = api_ids[1];
+
+        // Cap at 10 per host -> should delete 25 - 10 - 2 protected = 13 rows
+        let pruned = db.prune_old_auto_snapshots(10, active_id).unwrap();
+        assert_eq!(pruned, 13);
+        assert!(db.get(manual_id).unwrap().is_some(), "manual XML upload must survive retention");
+        assert!(db.get(api_ids[0]).unwrap().is_some(), "target.last_snapshot_id must survive retention");
+        assert!(db.get(active_id).unwrap().is_some(), "active_id must survive retention");
+        assert!(db.get(api_ids[24]).unwrap().is_some(), "newest API snapshot must survive retention");
+        assert!(db.get(api_ids[2]).unwrap().is_none(), "unprotected old API snapshot should be pruned");
+
+        // Push audit log cap preserves active `applied` row while pruning oldest terminal rows
+        let active_audit = db
+            .insert_push_audit(Some(tid), "https://10.0.0.1", "applied", "{}", "0/0", Some("rb-live"), Some("2099-01-01T00:00:00Z"), Some(active_id), "live")
+            .unwrap();
+        for i in 0..70 {
+            db.insert_push_audit(Some(tid), "https://10.0.0.1", "dry_run", "{}", "0/0", None, None, Some(active_id), &format!("dry-{i}"))
+                .unwrap();
+        }
+        let pruned_audit = db.prune_old_push_audit_rows(50).unwrap();
+        assert_eq!(pruned_audit, 20);
+        let remaining = db.list_push_audit(100).unwrap();
+        assert!(remaining.iter().any(|r| r.id == active_audit && r.mode == "applied"));
+
+        // Reconcile expired applied pushes with mixed RFC3339 offsets (+00:00 and Z)
+        let exp_z = db
+            .insert_push_audit(Some(tid), "https://10.0.0.1", "applied", "{}", "0/0", Some("rb-z"), Some("2025-01-01T00:00:00Z"), None, "old Z")
+            .unwrap();
+        let exp_off = db
+            .insert_push_audit(Some(tid), "https://10.0.0.1", "applied", "{}", "0/0", Some("rb-off"), Some("2025-01-01T00:00:00+00:00"), None, "old +00:00")
+            .unwrap();
+        let confirming = db
+            .insert_push_audit(Some(tid), "https://10.0.0.1", "applied", "{}", "0/0", Some("rb-conf"), Some("2025-01-01T00:00:00Z"), None, "confirming")
+            .unwrap();
+        let mut active_confirming = HashSet::new();
+        active_confirming.insert(confirming);
+        let reconciled = db.reconcile_expired_applied_pushes(&active_confirming, 60).unwrap();
+        assert_eq!(reconciled, 2);
+        let after = db.list_push_audit(100).unwrap();
+        assert_eq!(after.iter().find(|r| r.id == exp_z).unwrap().mode, "expired_unverified");
+        assert_eq!(after.iter().find(|r| r.id == exp_off).unwrap().mode, "expired_unverified");
+        assert_eq!(after.iter().find(|r| r.id == confirming).unwrap().mode, "applied");
+        assert_eq!(after.iter().find(|r| r.id == active_audit).unwrap().mode, "applied");
     }
 }

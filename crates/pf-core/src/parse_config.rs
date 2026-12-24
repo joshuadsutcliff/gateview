@@ -50,7 +50,7 @@ fn first_token_after_c_comments(s: &str) -> Option<char> {
 }
 
 fn looks_like_mikrotik_rsc(input: &str) -> bool {
-    for raw in input.lines().take(120) {
+    for raw in input.lines().take(500) {
         let l = raw.trim();
         if l.is_empty() || l.starts_with('#') {
             continue;
@@ -61,7 +61,10 @@ fn looks_like_mikrotik_rsc(input: &str) -> bool {
             || low.starts_with("/interface vlan")
             || low.starts_with("/interface list")
             || low.starts_with("/interface bridge")
+            || low.starts_with("/interface ethernet")
+            || low.starts_with("/interface wireguard")
             || low.starts_with("/ip address")
+            || low.starts_with("/ipv6 address")
             || low.starts_with("/ip dhcp-server")
             || low.starts_with("/system identity")
         {

@@ -40,11 +40,12 @@ use pf_core::{
     write_xml::{XmlPatchSummary, patch_snapshot_xml},
 };
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tower_http::compression::CompressionLayer;
+
+const LIVE_PUSH_DISABLED_MSG: &str = "Live OPNsense push is experimental and disabled by default. Restart Gateview with GATEVIEW_ENABLE_LIVE_PUSH=1 to enable live firewall mutations. Dry-run previews and Patched XML Export remain available.";
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const THEME_JS: &str = include_str!("../../../web/theme.js");
@@ -121,13 +122,32 @@ struct AppState {
     active: Mutex<FirewallSnapshot>,
     csrf_token: String,
     auth: Arc<auth::AuthConfig>,
+    live_push_enabled: bool,
     gitops_base_dir: PathBuf,
     gitops_lock: tokio::sync::Mutex<()>,
+    in_flight_syncs: Mutex<std::collections::HashSet<i64>>,
     geoip_resolver: geoip::GeoIpResolver,
     pending_pushes: Mutex<std::collections::HashMap<i64, PendingPush>>,
     rollback_window_secs: u64,
+    apply_timeout_secs: u64,
+    max_snapshots_per_host: usize,
     #[cfg(test)]
     key_dir_override: Option<PathBuf>,
+}
+
+struct SyncInFlightGuard {
+    state: Arc<AppState>,
+    target_id: i64,
+}
+
+impl Drop for SyncInFlightGuard {
+    fn drop(&mut self) {
+        self.state
+            .in_flight_syncs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.target_id);
+    }
 }
 
 impl AppState {
@@ -144,6 +164,7 @@ impl AppState {
 struct SnapshotBundle {
     snapshot_id: i64,
     has_raw_xml: bool,
+    live_push_enabled: bool,
     snapshot: FirewallSnapshot,
     audit: AuditReport,
     matrix: ZoneMatrix,
@@ -329,6 +350,7 @@ struct PushPlanReq {
 #[derive(Serialize)]
 struct PushPlanResp {
     plan: LivePushPlan,
+    live_push_enabled: bool,
     target_configured: bool,
     target_id: Option<i64>,
     target_url: Option<String>,
@@ -410,52 +432,15 @@ struct DiffQuery {
     b: i64,
 }
 
-fn generate_csrf_token() -> String {
-    let mut buf = [0u8; 24];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut buf).is_ok() {
-            return buf.iter().map(|b| format!("{b:02x}")).collect();
-        }
-    }
-    // Cross-platform fallback (Windows/non-Unix) using OS-seeded RandomState + PID + timestamp.
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut out = String::with_capacity(48);
-    let pid = std::process::id();
-    for i in 0..3u64 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u32(pid);
-        h.write_u64(i);
-        h.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        );
-        out.push_str(&format!("{:016x}", h.finish()));
-    }
-    out
+fn generate_csrf_token() -> Result<String, String> {
+    let buf = auth::random_bytes::<24>()?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn generate_assertion_id() -> String {
-    let mut buf = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut buf).is_ok()
-    {
-        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-        return format!("asrt-{hex}");
-    }
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = RandomState::new().build_hasher();
-    h.write_u32(std::process::id());
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    format!("asrt-{:016x}", h.finish())
+fn generate_assertion_id() -> Result<String, String> {
+    let buf = auth::random_bytes::<8>()?;
+    let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("asrt-{hex}"))
 }
 
 fn check_csrf(st: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
@@ -473,16 +458,23 @@ fn check_csrf(st: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Str
 }
 
 fn bundle_for(st: &AppState, id: i64, snap: FirewallSnapshot, profile: &ComplianceProfile) -> SnapshotBundle {
-    let (acceptances, has_raw_xml, assertions, db_hosts, history) = {
-        let db = st.db.lock().unwrap();
+    let (acceptances, has_raw_xml, assertions, db_hosts, history_jsons) = {
+        let db = st.db.lock().unwrap_or_else(|e| e.into_inner());
         let acc = db.list_acceptances().unwrap_or_default();
         let has_xml = snap.platform.supports_xml_patch()
             && db.get_raw_xml(id).ok().flatten().is_some();
         let asrts = db.list_assertions().unwrap_or_default();
         let hosts = db.list_hosts().unwrap_or_default();
-        let hist = db.list_snapshots_for_host(&snap.hostname, 200).unwrap_or_default();
+        // Extract raw JSON strings under the DB lock; deserialize outside to avoid blocking the server.
+        let hist = db
+            .list_snapshot_jsons_for_host(&snap.hostname, 365)
+            .unwrap_or_default();
         (acc, has_xml, asrts, hosts, hist)
     };
+    let history: Vec<FirewallSnapshot> = history_jsons
+        .iter()
+        .filter_map(|json| serde_json::from_str::<FirewallSnapshot>(json).ok())
+        .collect();
     let persisted_host_ips: Vec<String> = db_hosts.iter().map(|h| h.ip.clone()).collect();
     let host_dir = HostDirectory::merge(&snap.hosts, &db_hosts);
     let now_date = Utc::now().format("%Y-%m-%d").to_string();
@@ -500,6 +492,7 @@ fn bundle_for(st: &AppState, id: i64, snap: FirewallSnapshot, profile: &Complian
     SnapshotBundle {
         snapshot_id: id,
         has_raw_xml,
+        live_push_enabled: st.live_push_enabled,
         snapshot: snap,
         audit,
         matrix,
@@ -564,31 +557,188 @@ async fn send_webhook(cfg: &AlertSettings, title: &str, message: &str) -> Result
     Ok(())
 }
 
+fn rules_structurally_equal_ignoring_stats(a: &FilterRule, b: &FilterRule) -> bool {
+    a.id == b.id
+        && a.order == b.order
+        && a.enabled == b.enabled
+        && a.floating == b.floating
+        && a.automatic == b.automatic
+        && a.quick == b.quick
+        && a.action == b.action
+        && a.interface == b.interface
+        && a.direction == b.direction
+        && a.ip_family == b.ip_family
+        && a.protocol == b.protocol
+        && a.src == b.src
+        && a.src_not == b.src_not
+        && a.src_port == b.src_port
+        && a.dst == b.dst
+        && a.dst_not == b.dst_not
+        && a.dst_port == b.dst_port
+        && a.gateway == b.gateway
+        && a.log == b.log
+        && a.description == b.description
+}
+
+/// Strict structural equality covering ALL snapshot config fields except `captured_at`,
+/// `active_states`, `state_limit`, and `rule.stats`. Never relies on `diff_snapshots` alone.
+fn snapshots_structurally_equal_ignoring_stats(a: &FirewallSnapshot, b: &FirewallSnapshot) -> bool {
+    if a.platform != b.platform
+        || !a.hostname.eq_ignore_ascii_case(&b.hostname)
+        || a.source != b.source
+        || a.rules.len() != b.rules.len()
+        || a.interfaces.len() != b.interfaces.len()
+        || a.aliases.len() != b.aliases.len()
+        || a.nat_rules.len() != b.nat_rules.len()
+        || a.hosts.len() != b.hosts.len()
+    {
+        return false;
+    }
+    if !a
+        .rules
+        .iter()
+        .zip(b.rules.iter())
+        .all(|(ra, rb)| rules_structurally_equal_ignoring_stats(ra, rb))
+    {
+        return false;
+    }
+    // Serialize non-volatile config sections to compare interfaces, aliases, nat_rules, and hosts strictly.
+    let eq_ifaces = serde_json::to_value(&a.interfaces).ok() == serde_json::to_value(&b.interfaces).ok();
+    let eq_aliases = serde_json::to_value(&a.aliases).ok() == serde_json::to_value(&b.aliases).ok();
+    let eq_nat = serde_json::to_value(&a.nat_rules).ok() == serde_json::to_value(&b.nat_rules).ok();
+    let eq_hosts = serde_json::to_value(&a.hosts).ok() == serde_json::to_value(&b.hosts).ok();
+    eq_ifaces && eq_aliases && eq_nat && eq_hosts
+}
+
+/// Returns true ONLY when every rule's live stat presence is preserved, no counter dropped
+/// (pf reload / reboot), and no rule transitioned between zero-hit and active.
+fn stats_safe_to_coalesce(prev: &FirewallSnapshot, next: &FirewallSnapshot) -> bool {
+    if prev.rules.len() != next.rules.len() {
+        return false;
+    }
+    for (p, n) in prev.rules.iter().zip(next.rules.iter()) {
+        match (&p.stats, &n.stats) {
+            (None, None) => {}
+            (Some(ps), Some(ns)) => {
+                if ns.evaluations < ps.evaluations
+                    || ns.bytes < ps.bytes
+                    || ns.packets < ps.packets
+                {
+                    return false;
+                }
+                if (ps.packets == 0) != (ns.packets == 0) {
+                    return false;
+                }
+            }
+            _ => return false, // Never let a transient stats outage wipe live counters
+        }
+    }
+    true
+}
+
+fn same_utc_day(a: &str, b: &str) -> bool {
+    let Ok(da) = DateTime::parse_from_rfc3339(a.trim()) else {
+        return false;
+    };
+    let Ok(db) = DateTime::parse_from_rfc3339(b.trim()) else {
+        return false;
+    };
+    da.with_timezone(&Utc).date_naive() == db.with_timezone(&Utc).date_naive()
+}
+
+/// Persists a synced OPNsense API snapshot into SQLite, coalescing unchanged same-UTC-day polls
+/// in-place when all safety invariants hold, and otherwise inserting a new immutable row.
+fn persist_synced_snapshot(
+    db: &SnapshotDb,
+    target: &FleetTarget,
+    snap: &FirewallSnapshot,
+    prev_snap_opt: Option<&FirewallSnapshot>,
+    drift_status: &str,
+) -> Result<(i64, bool), String> {
+    if drift_status == "clean"
+        && let Some(prev_id) = target.last_snapshot_id
+        && let Some(prev) = prev_snap_opt
+        && db.get_raw_xml(prev_id).ok().flatten().is_none()
+        && db
+            .get_snapshot_client_name(prev_id)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.trim() == target.client_name.trim())
+        && prev.source.starts_with("opnsense-api:")
+        && snapshots_structurally_equal_ignoring_stats(prev, snap)
+        && stats_safe_to_coalesce(prev, snap)
+        && same_utc_day(&prev.captured_at, &snap.captured_at)
+        && db.is_latest_snapshot_for_host(&snap.hostname, prev_id).unwrap_or(false)
+        && db
+            .has_earlier_stat_api_snapshot_for_host(&snap.hostname, prev_id)
+            .unwrap_or(false)
+        && db.update_snapshot_in_place(prev_id, snap)?
+    {
+        return Ok((prev_id, true));
+    }
+    let new_id = db.insert(snap, &target.client_name)?;
+    Ok((new_id, false))
+}
+
 async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<FleetTarget, String> {
+    {
+        let mut inflight = st.in_flight_syncs.lock().unwrap_or_else(|e| e.into_inner());
+        if !inflight.insert(target.id) {
+            return Err("Sync already in progress for this target".to_string());
+        }
+    }
+    let _sync_guard = SyncInFlightGuard {
+        state: Arc::clone(st),
+        target_id: target.id,
+    };
+
     let now_iso = Utc::now().to_rfc3339();
     let now_date = Utc::now().format("%Y-%m-%d").to_string();
     let (key, secret) = match st.load_target_key_file(&target.key_file) {
         Ok(ks) => ks,
         Err(e) => {
-            let _ = st.db.lock().unwrap().update_target_error(target.id, &now_iso, &e);
+            let _ = st
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_target_error(target.id, &now_iso, &e);
             return Err(e);
         }
     };
 
-    let snap = match opnsense_client::fetch_opnsense_snapshot(
-        &target.url,
-        &key,
-        &secret,
-        target.insecure_tls,
+    let snap = match tokio::time::timeout(
+        Duration::from_secs(60),
+        opnsense_client::fetch_opnsense_snapshot(
+            &target.url,
+            &key,
+            &secret,
+            target.insecure_tls,
+        ),
     )
     .await
     {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = st.db.lock().unwrap().update_target_error(target.id, &now_iso, &e);
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let _ = st
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_target_error(target.id, &now_iso, &e);
             return Err(e);
         }
+        Err(_elapsed) => {
+            let msg = "OPNsense sync timed out after 60s".to_string();
+            let _ = st
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_target_error(target.id, &now_iso, &msg);
+            return Err(msg);
+        }
     };
+
+    // Preserve lock ordering (`active_id` before `db`) when running bounded retention pruning.
+    let active_id = *st.active_id.lock().unwrap_or_else(|e| e.into_inner());
 
     let (
         new_id,
@@ -603,7 +753,7 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
         assertions,
         db_hosts,
     ) = {
-        let db = st.db.lock().unwrap();
+        let db = st.db.lock().unwrap_or_else(|e| e.into_inner());
         let prev_snap = target
             .last_snapshot_id
             .and_then(|pid| db.get(pid).ok().flatten());
@@ -611,10 +761,9 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
         let assertions = db.list_assertions().unwrap_or_default();
         let db_hosts = db.list_hosts().unwrap_or_default();
         let audit = audit_snapshot_with_profile(&snap, &ComplianceProfile::Standard, &acceptances, &now_date);
-        let new_id = db.insert(&snap, &target.client_name)?;
 
-        let (d_status, d_summary) = if let Some(prev) = prev_snap {
-            let d = diff_snapshots(&prev, &snap);
+        let (d_status, d_summary) = if let Some(ref prev) = prev_snap {
+            let d = diff_snapshots(prev, &snap);
             let changes = d.added_rules.len()
                 + d.removed_rules.len()
                 + d.modified_rules.len()
@@ -639,6 +788,9 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
             ("clean".to_string(), "Baseline snapshot captured".to_string())
         };
 
+        let (new_id, coalesced) =
+            persist_synced_snapshot(&db, target, &snap, prev_snap.as_ref(), &d_status)?;
+
         let high = audit
             .findings
             .iter()
@@ -652,6 +804,9 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
             &d_status,
             &d_summary,
         )?;
+        if !coalesced {
+            let _ = db.prune_old_auto_snapshots(st.max_snapshots_per_host, active_id);
+        }
         let alert_cfg = db.get_alert_settings().unwrap_or_default();
         let gitops_cfg = db.get_gitops_settings().unwrap_or_default();
         (
@@ -668,6 +823,16 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
             db_hosts,
         )
     };
+
+    // Re-syncing live firewall state resolves any stale OutcomeUnknown marker for this target/URL.
+    {
+        let target_url_key = normalize_target_url_key(&target.url);
+        let mut pushes = st.pending_pushes.lock().unwrap_or_else(|e| e.into_inner());
+        pushes.retain(|&tid, p| {
+            !((tid == target.id || p.target_url_key == target_url_key)
+                && p.state == PendingPushState::OutcomeUnknown)
+        });
+    }
 
     if alert_cfg.enabled {
         let should_alert = (alert_cfg.alert_on_drift && drift_status == "drifted")
@@ -697,7 +862,7 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
 
     st.db
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get_target(target.id)?
         .ok_or_else(|| "Target disappeared after sync".to_string())
 }
@@ -707,32 +872,44 @@ async fn run_gitops_backup_locked(
     cfg: GitOpsSettings,
     input: gitops::GitOpsSnapshotInput,
 ) -> Result<gitops::GitOpsRunResult, String> {
-    let _guard = st.gitops_lock.lock().await;
-    let base_dir = st.gitops_base_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        gitops::execute_gitops_backup(&base_dir, &cfg, &input)
+    // Run inside a detached task owning `Arc<AppState>` so caller cancellation (HTTP disconnect
+    // or outer timeout) can NEVER drop `gitops_lock` while `spawn_blocking` is still mutating
+    // the Git-Ops worktree.
+    let st_owned = Arc::clone(st);
+    tokio::spawn(async move {
+        let _guard = st_owned.gitops_lock.lock().await;
+        let base_dir = st_owned.gitops_base_dir.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            gitops::execute_gitops_backup(&base_dir, &cfg, &input)
+        })
+        .await
+        .map_err(|e| format!("Git-Ops worker failed: {e}"))?;
+
+        match res {
+            Ok(ok) => {
+                let _ = st_owned
+                    .db
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_gitops_run_result(
+                        ok.commit_sha.as_deref(),
+                        ok.commit_at.as_deref(),
+                        None,
+                    );
+                Ok(ok)
+            }
+            Err(err) => {
+                let _ = st_owned
+                    .db
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_gitops_run_result(None, None, Some(&err));
+                Err(err)
+            }
+        }
     })
     .await
-    .map_err(|e| format!("Git-Ops worker failed: {e}"))?;
-
-    match res {
-        Ok(ok) => {
-            let _ = st.db.lock().unwrap().update_gitops_run_result(
-                ok.commit_sha.as_deref(),
-                ok.commit_at.as_deref(),
-                None,
-            );
-            Ok(ok)
-        }
-        Err(err) => {
-            let _ = st
-                .db
-                .lock()
-                .unwrap()
-                .update_gitops_run_result(None, None, Some(&err));
-            Err(err)
-        }
-    }
+    .map_err(|e| format!("Git-Ops coordinator task failed: {e}"))?
 }
 
 enum CliCommand {
@@ -871,9 +1048,18 @@ async fn serve_http() {
         );
     }
 
+    let live_push_enabled = std::env::var("GATEVIEW_ENABLE_LIVE_PUSH")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    let max_snapshots_per_host = std::env::var("GATEVIEW_MAX_SNAPSHOTS_PER_HOST")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.max(10))
+        .unwrap_or(db::DEFAULT_MAX_SNAPSHOTS_PER_HOST);
+
     let db = SnapshotDb::open_default().expect("failed to open gateview SQLite database");
     let _ = db.reconcile_stale_pending_pushes();
-    let csrf_token = generate_csrf_token();
+    let csrf_token = generate_csrf_token().expect("failed reading OS CSPRNG for CSRF token");
     let gitops_base_dir = gitops::default_gitops_base_dir();
 
     let opnsense_url = std::env::var("GATEVIEW_OPNSENSE_URL").ok();
@@ -901,7 +1087,11 @@ async fn serve_http() {
         }
     }
 
-    let initial_snap = if let Some(ref url) = opnsense_url {
+    let existing_snaps = db
+        .list()
+        .expect("failed reading existing snapshots from SQLite database");
+
+    let live_boot_snap = if let Some(ref url) = opnsense_url {
         if std::path::Path::new(&default_key).exists() {
             match opnsense_client::load_key_file(&default_key) {
                 Ok((k, s)) => match opnsense_client::fetch_opnsense_snapshot(url, &k, &s, false).await {
@@ -911,50 +1101,49 @@ async fn serve_http() {
                             url,
                             snap.rules.len()
                         );
-                        snap
+                        Some(snap)
                     }
                     Err(e) => {
-                        eprintln!("Live OPNsense startup sync skipped ({e}); loading sample fixture");
-                        parse_config_xml(
-                            SAMPLE_XML,
-                            "fixture:opnsense-sample.xml",
-                            &Utc::now().to_rfc3339(),
-                        )
-                        .expect("sample fixture valid")
+                        eprintln!("Live OPNsense startup sync skipped ({e})");
+                        None
                     }
                 },
-                Err(_) => parse_config_xml(
-                    SAMPLE_XML,
-                    "fixture:opnsense-sample.xml",
-                    &Utc::now().to_rfc3339(),
-                )
-                .expect("sample fixture valid"),
+                Err(e) => {
+                    eprintln!("Live OPNsense startup key load skipped ({e})");
+                    None
+                }
             }
         } else {
-            parse_config_xml(
-                SAMPLE_XML,
-                "fixture:opnsense-sample.xml",
-                &Utc::now().to_rfc3339(),
-            )
-            .expect("sample fixture valid")
+            None
         }
     } else {
-        parse_config_xml(
+        None
+    };
+
+    // Reuse the latest existing DB snapshot on restart instead of duplicating SAMPLE_XML on every boot.
+    let (initial_id, initial_snap) = if let Some(live_snap) = live_boot_snap {
+        let id = db
+            .insert_with_xml(&live_snap, "Homelab", None)
+            .expect("failed inserting startup live snapshot");
+        (id, live_snap)
+    } else if let Some(latest) = existing_snaps.first()
+        && let Some(loaded) = db
+            .get(latest.id)
+            .expect("failed loading latest existing snapshot")
+    {
+        (latest.id, loaded)
+    } else {
+        let sample = parse_config_xml(
             SAMPLE_XML,
             "fixture:opnsense-sample.xml",
             &Utc::now().to_rfc3339(),
         )
-        .expect("sample fixture valid")
+        .expect("sample fixture valid");
+        let id = db
+            .insert_with_xml(&sample, "Homelab", Some(SAMPLE_XML))
+            .expect("failed seeding initial sample snapshot");
+        (id, sample)
     };
-
-    let initial_raw_xml = if initial_snap.source.starts_with("fixture:") {
-        Some(SAMPLE_XML)
-    } else {
-        None
-    };
-    let initial_id = db
-        .insert_with_xml(&initial_snap, "Homelab", initial_raw_xml)
-        .unwrap_or(1);
     let geoip_resolver = geoip::GeoIpResolver::load_default();
     if let Some(ref p) = geoip_resolver.status().path {
         println!("Loaded local GeoIP MMDB from {p}");
@@ -965,40 +1154,97 @@ async fn serve_http() {
         active: Mutex::new(initial_snap),
         csrf_token,
         auth: Arc::clone(&auth_cfg),
+        live_push_enabled,
         gitops_base_dir,
         gitops_lock: tokio::sync::Mutex::new(()),
+        in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
         geoip_resolver,
         pending_pushes: Mutex::new(std::collections::HashMap::new()),
         rollback_window_secs: 60,
+        apply_timeout_secs: 15,
+        max_snapshots_per_host,
         #[cfg(test)]
         key_dir_override: None,
     });
 
-    // Background scheduled polling task (checks every 60s)
+    // Background scheduled polling + state reaper + SQLite maintenance task (60s cadence)
     let bg_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await; // skip immediate tick on boot
+        let mut tick_count: u64 = 0;
         loop {
             interval.tick().await;
-            let targets = bg_state.db.lock().unwrap().list_targets().unwrap_or_default();
+            tick_count = tick_count.wrapping_add(1);
+
+            // 1. Reap expired/terminal in-memory pending_pushes (never touch Staging/Confirming)
+            reap_pending_pushes(&bg_state);
+
+            // 2. Poll due fleet targets with per-target panic isolation and 60s timeout
+            let targets = bg_state
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_targets()
+                .unwrap_or_default();
             let now = Utc::now();
             for t in targets {
                 if t.poll_interval_mins <= 0 {
                     continue;
                 }
-                let due = match t.last_sync_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()) {
+                let due = match t
+                    .last_sync_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                {
                     None => true,
                     Some(last) => (now - last.with_timezone(&Utc)).num_minutes() >= t.poll_interval_mins,
                 };
-                if due {
-                    let _ = sync_single_target(&bg_state, &t).await;
+                if !due {
+                    continue;
                 }
+                let already_running = bg_state
+                    .in_flight_syncs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&t.id);
+                if already_running {
+                    continue;
+                }
+                let st_task = Arc::clone(&bg_state);
+                let tid = t.id;
+                // OPNsense fetch is bounded to 60s inside `sync_single_target`, and Git-Ops
+                // has its own 30s local / 45s push timeouts while holding `gitops_lock` in a
+                // detached task. Running `sync_single_target` directly inside a spawned task
+                // isolates panics without cancelling `SyncInFlightGuard` mid-Git-Ops.
+                let handle = tokio::spawn(async move { sync_single_target(&st_task, &t).await });
+                if let Err(join_err) = handle.await {
+                    let ts = Utc::now().to_rfc3339();
+                    let _ = bg_state
+                        .db
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .update_target_error(
+                            tid,
+                            &ts,
+                            &format!("Scheduled poll task failed: {join_err}"),
+                        );
+                }
+            }
+
+            // 3. Hourly bounded retention & SQLite maintenance (PRAGMA optimize / WAL checkpoint)
+            if tick_count.is_multiple_of(60) {
+                let active_id = *bg_state.active_id.lock().unwrap_or_else(|e| e.into_inner());
+                let db = bg_state.db.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = db.prune_old_auto_snapshots(bg_state.max_snapshots_per_host, active_id);
+                let _ = db.prune_old_push_audit_rows(db::DEFAULT_MAX_PUSH_AUDIT_ROWS);
+                db.run_maintenance();
             }
         }
     });
 
-    let app = build_app(state);
+    let app = build_app(Arc::clone(&state));
 
     let url = format!("http://{bind_addr}");
     let no_browser = std::env::var("GATEVIEW_NO_BROWSER").as_deref() == Ok("1");
@@ -1028,7 +1274,11 @@ async fn serve_http() {
         );
         std::process::exit(1);
     }
-    println!("Gateview running at {url} (auth: {})", auth_cfg.auth_meta_value());
+    println!(
+        "Gateview running at {url} (auth: {}, live_push: {})",
+        auth_cfg.auth_meta_value(),
+        if live_push_enabled { "experimental-enabled" } else { "disabled" }
+    );
     let open_url = url.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1041,6 +1291,62 @@ async fn serve_http() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("server failed");
+    state
+        .db
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .run_maintenance();
+}
+
+fn reap_pending_pushes(st: &AppState) {
+    let now_inst = tokio::time::Instant::now();
+    let linger = Duration::from_secs(900); // keep terminal states 15m for late UI probes
+    let mut expired_to_mark: Vec<(i64, String)> = Vec::new();
+    let mut active_confirming_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+    {
+        let mut map = st.pending_pushes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut remove_keys: Vec<i64> = Vec::new();
+        for (&tid, p) in map.iter_mut() {
+            match p.state {
+                PendingPushState::Staging => {}
+                PendingPushState::Confirming => {
+                    active_confirming_ids.insert(p.audit_id);
+                }
+                PendingPushState::AwaitingConfirm => {
+                    if now_inst >= p.deadline {
+                        p.state = PendingPushState::Expired;
+                        expired_to_mark.push((p.audit_id, p.rollback_revision.clone()));
+                        if now_inst >= p.deadline + linger {
+                            remove_keys.push(tid);
+                        }
+                    }
+                }
+                PendingPushState::Confirmed
+                | PendingPushState::Expired
+                | PendingPushState::OutcomeUnknown => {
+                    if now_inst >= p.deadline + linger {
+                        remove_keys.push(tid);
+                    }
+                }
+            }
+        }
+        for k in remove_keys {
+            map.remove(&k);
+        }
+    }
+
+    let db = st.db.lock().unwrap_or_else(|e| e.into_inner());
+    for (aid, rev) in expired_to_mark {
+        let _ = db.update_push_audit_status(
+            aid,
+            "expired_unverified",
+            Some(&rev),
+            None,
+            "Confirmation window expired without confirmation; remote rollback was not independently verified. Re-sync firewall to confirm state.",
+        );
+    }
+    let _ = db.reconcile_expired_applied_pushes(&active_confirming_ids, 120);
 }
 
 async fn shutdown_signal() {
@@ -1094,15 +1400,29 @@ async fn auth_and_cache_middleware(
                 && matches!(method, Method::GET | Method::HEAD)
                 && st.auth.token_auth_enabled()
             {
-                return (
+                let had_stale_cookie = st.auth.has_session_cookie(req.headers());
+                let location = if had_stale_cookie {
+                    "/login?error=expired"
+                } else {
+                    "/login"
+                };
+                let mut resp = (
                     StatusCode::FOUND,
                     [
-                        (header::LOCATION, "/login"),
+                        (header::LOCATION, location),
                         (header::CACHE_CONTROL, "no-store"),
                         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                     ],
                 )
                     .into_response();
+                if had_stale_cookie {
+                    let is_secure = st.auth.is_request_secure(req.headers(), peer_ip);
+                    let clear = st.auth.clear_session_cookie(is_secure);
+                    if let Ok(hdr_val) = HeaderValue::from_str(&clear) {
+                        resp.headers_mut().insert(header::SET_COOKIE, hdr_val);
+                    }
+                }
+                return resp;
             }
             return (
                 StatusCode::UNAUTHORIZED,
@@ -1495,9 +1815,10 @@ async fn serve_index(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let injected = INDEX_HTML.replace(
         "<meta charset=\"UTF-8\" />",
         &format!(
-            "<meta charset=\"UTF-8\" />\n<meta name=\"gateview-csrf\" content=\"{}\" />\n<meta name=\"gateview-auth\" content=\"{}\" />",
+            "<meta charset=\"UTF-8\" />\n<meta name=\"gateview-csrf\" content=\"{}\" />\n<meta name=\"gateview-auth\" content=\"{}\" />\n<meta name=\"gateview-live-push\" content=\"{}\" />",
             st.csrf_token,
-            st.auth.auth_meta_value()
+            st.auth.auth_meta_value(),
+            if st.live_push_enabled { "enabled" } else { "disabled" }
         ),
     );
     (
@@ -1929,7 +2250,8 @@ async fn create_assertion(
     Json(input): Json<PolicyAssertionInput>,
 ) -> Result<(StatusCode, Json<PolicyAssertion>), (StatusCode, String)> {
     check_csrf(&st, &headers)?;
-    let fallback_id = generate_assertion_id();
+    let fallback_id = generate_assertion_id()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let validated = validate_assertion_input(input, Some(&fallback_id))
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let db = st.db.lock().unwrap();
@@ -2077,8 +2399,20 @@ async fn import_assertions_http(
         raw_str.to_string()
     };
 
-    let validated = import_assertions_json_with_ids(&suite_json, |_| generate_assertion_id())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let mut id_gen_err: Option<String> = None;
+    let validated = import_assertions_json_with_ids(&suite_json, |idx| {
+        match generate_assertion_id() {
+            Ok(id) => id,
+            Err(e) => {
+                id_gen_err = Some(e);
+                format!("asrt-err-{idx}")
+            }
+        }
+    })
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if let Some(err) = id_gen_err {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, err));
+    }
 
     let (imported, assertions) = {
         let mut db = st.db.lock().unwrap();
@@ -2411,9 +2745,9 @@ async fn run_gitops_http(
             st.active.lock().unwrap().clone()
         };
         let client_name = db
-            .list()
+            .get_snapshot_client_name(snap_id)
             .ok()
-            .and_then(|rows| rows.into_iter().find(|r| r.id == snap_id).map(|r| r.client_name))
+            .flatten()
             .filter(|c| !c.trim().is_empty())
             .unwrap_or_else(|| "default".to_string());
         let raw_xml = db.get_raw_xml(snap_id).ok().flatten();
@@ -2938,6 +3272,7 @@ async fn whatif_push_plan(
 
     Ok(Json(PushPlanResp {
         plan,
+        live_push_enabled: st.live_push_enabled,
         target_configured: target_opt.is_some(),
         target_id: target_opt.as_ref().map(|t| t.id),
         target_url: target_opt.as_ref().map(|t| t.url.clone()),
@@ -2960,8 +3295,11 @@ async fn whatif_push_apply(
     Json(req): Json<PushApplyReq>,
 ) -> Result<Json<PushApplyResp>, (StatusCode, String)> {
     check_csrf(&st, &headers)?;
-    let base_id = *st.active_id.lock().unwrap();
-    let base = st.active.lock().unwrap().clone();
+    if !st.live_push_enabled {
+        return Err((StatusCode::FORBIDDEN, LIVE_PUSH_DISABLED_MSG.to_string()));
+    }
+    let base_id = *st.active_id.lock().unwrap_or_else(|e| e.into_inner());
+    let base = st.active.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !base.platform.supports_live_push() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -2972,7 +3310,7 @@ async fn whatif_push_apply(
         ));
     }
     let (assertions, db_hosts, target) = {
-        let db = st.db.lock().unwrap();
+        let db = st.db.lock().unwrap_or_else(|e| e.into_inner());
         let asrts = db.list_assertions().unwrap_or_default();
         let hosts = db.list_hosts().unwrap_or_default();
         let tgt = resolve_push_target(&db, req.target_id)?.ok_or_else(|| {
@@ -3028,7 +3366,7 @@ async fn whatif_push_apply(
     // remote call so concurrent pushes cannot interleave mutations/savepoints.
     let target_url_key = normalize_target_url_key(&target.url);
     {
-        let mut guard = st.pending_pushes.lock().unwrap();
+        let mut guard = st.pending_pushes.lock().unwrap_or_else(|e| e.into_inner());
         let now_inst = tokio::time::Instant::now();
         for (&existing_tid, existing) in guard.iter() {
             if existing_tid != target.id && existing.target_url_key != target_url_key {
@@ -3048,6 +3386,15 @@ async fn whatif_push_apply(
                     StatusCode::CONFLICT,
                     format!(
                         "A rollback confirmation request is currently in flight for '{}'; wait for it to finish before starting a new push.",
+                        target.url
+                    ),
+                ));
+            }
+            if existing.state == PendingPushState::OutcomeUnknown {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "The previous live push on '{}' had an unknown apply outcome. Re-sync live state from OPNsense before staging another push.",
                         target.url
                     ),
                 ));
@@ -3074,7 +3421,7 @@ async fn whatif_push_apply(
             },
         );
     }
-    let mut _staging_guard = StagingGuard {
+    let staging_guard = StagingGuard {
         state: Arc::clone(&st),
         target_id: target.id,
         url_key: target_url_key.clone(),
@@ -3090,7 +3437,7 @@ async fn whatif_push_apply(
     let audit_id = st
         .db
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert_push_audit(
             Some(target.id),
             &target.url,
@@ -3108,143 +3455,209 @@ async fn whatif_push_apply(
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let outcome = match opnsense_client::execute_filter_push_batch(
-        &target.url,
-        &api_key,
-        &api_secret,
-        target.insecure_tls,
-        &plan.operations,
-    )
-    .await
-    {
-        Ok(ok) => ok,
-        Err(batch_err) => {
-            let err_detail = serde_json::to_string(&batch_err)
-                .unwrap_or_else(|_| batch_err.error.clone());
-            let err_mode = if batch_err.outcome_unknown {
-                "outcome_unknown"
-            } else {
-                "failed"
-            };
-            let _ = st.db.lock().unwrap().update_push_audit_status(
-                audit_id,
-                err_mode,
-                None,
-                None,
-                &err_detail,
-            );
-            return Err((StatusCode::BAD_GATEWAY, err_detail));
-        }
-    };
+    // Run remote batch + state transition + DB audit update in a detached task that owns
+    // `staging_guard`. If the HTTP client disconnects/aborts mid-apply, the batch still completes,
+    // records any late rollback_revision or outcome_unknown in SQLite, and keeps target locks honest.
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<PushApplyResp, (StatusCode, String)>>();
+    let task_st = Arc::clone(&st);
+    let task_ops = plan.operations.clone();
+    let legacy_count = plan.unsupported_legacy_rules.len();
+    let task_target = target.clone();
+    let task_url_key = target_url_key;
 
-    if let Some(ref rev) = outcome.rollback_revision {
-        let window_secs = st.rollback_window_secs;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(window_secs);
-        let expires_at_iso =
-            (Utc::now() + chrono::Duration::seconds(window_secs as i64)).to_rfc3339();
-        let detail = if force_override {
-            format!(
-                "Applied {} op(s) with safety-gate override; awaiting confirmation within {}s",
-                outcome.completed_ops.len(),
-                window_secs
-            )
-        } else {
-            format!(
-                "Applied {} op(s); awaiting connectivity confirmation within {}s",
-                outcome.completed_ops.len(),
-                window_secs
-            )
-        };
-        let _ = st.db.lock().unwrap().update_push_audit_status(
-            audit_id,
-            "applied",
-            Some(rev),
-            Some(&expires_at_iso),
-            &detail,
-        );
-
-        let pending = PendingPush {
-            audit_id,
-            target_url_key,
-            rollback_revision: rev.clone(),
-            deadline,
-            state: PendingPushState::AwaitingConfirm,
-        };
-        st.pending_pushes.lock().unwrap().insert(target.id, pending);
-        _staging_guard.disarmed = true;
-
-        // Background dead-man's-switch expiration tracker (marks audit row expired_unverified)
-        let bg_st = Arc::clone(&st);
-        let bg_tid = target.id;
-        let bg_rev = rev.clone();
-        let bg_audit = audit_id;
-        tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            let should_mark = {
-                let mut map = bg_st.pending_pushes.lock().unwrap();
-                if let Some(p) = map.get_mut(&bg_tid)
-                    && p.audit_id == bg_audit
-                    && p.rollback_revision == bg_rev
-                    && p.state == PendingPushState::AwaitingConfirm
-                {
-                    p.state = PendingPushState::Expired;
-                    true
+    tokio::spawn(async move {
+        // Explicitly move the whole StagingGuard into the detached task (preventing Rust 2021+
+        // disjoint field capture of `.disarmed` alone) so the Staging lock survives client abort.
+        let mut staging_guard = staging_guard;
+        let apply_timeout = Duration::from_secs(task_st.apply_timeout_secs.max(1));
+        let outcome = match opnsense_client::execute_filter_push_batch_with_apply_timeout(
+            &task_target.url,
+            &api_key,
+            &api_secret,
+            task_target.insecure_tls,
+            &task_ops,
+            apply_timeout,
+        )
+        .await
+        {
+            Ok(ok) => ok,
+            Err(batch_err) => {
+                let err_detail = serde_json::to_string(&batch_err)
+                    .unwrap_or_else(|_| batch_err.error.clone());
+                let err_mode = if batch_err.outcome_unknown {
+                    "outcome_unknown"
                 } else {
-                    false
+                    "failed"
+                };
+                if batch_err.outcome_unknown {
+                    let mut map = task_st
+                        .pending_pushes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.insert(
+                        task_target.id,
+                        PendingPush {
+                            audit_id,
+                            target_url_key: task_url_key,
+                            rollback_revision: String::new(),
+                            deadline: tokio::time::Instant::now(),
+                            state: PendingPushState::OutcomeUnknown,
+                        },
+                    );
+                    staging_guard.disarmed = true;
                 }
-            };
-            if should_mark {
-                let _ = bg_st.db.lock().unwrap().update_push_audit_status(
-                    bg_audit,
-                    "expired_unverified",
-                    Some(&bg_rev),
-                    None,
-                    "Confirmation window expired without confirmation; remote rollback was not independently verified. Re-sync firewall to confirm state.",
-                );
+                let _ = task_st
+                    .db
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_push_audit_status(audit_id, err_mode, None, None, &err_detail);
+                let _ = tx.send(Err((StatusCode::BAD_GATEWAY, err_detail)));
+                return;
             }
-        });
+        };
 
-        Ok(Json(PushApplyResp {
-            audit_id,
-            target_id: target.id,
-            target_url: target.url,
-            mode: "applied".to_string(),
-            rollback_revision: Some(rev.clone()),
-            rollback_supported: true,
-            savepoint_used: outcome.savepoint_used,
-            rollback_window_secs: window_secs,
-            expires_at: Some(expires_at_iso),
-            completed_ops: outcome.completed_ops,
-            unsupported_legacy_count: plan.unsupported_legacy_rules.len(),
-            override_used: force_override,
-        }))
-    } else {
-        // Target applied directly without returning a rollback_revision (e.g. OPNsense 26.7+)
-        let detail = format!(
-            "Applied {} op(s) directly (target did not return a rollback_revision; no 60s auto-revert window active).",
-            outcome.completed_ops.len()
-        );
-        let _ = st.db.lock().unwrap().update_push_audit_status(
-            audit_id,
-            "confirmed",
-            None,
-            None,
-            &detail,
-        );
-        Ok(Json(PushApplyResp {
-            audit_id,
-            target_id: target.id,
-            target_url: target.url,
-            mode: "confirmed".to_string(),
-            rollback_revision: None,
-            rollback_supported: false,
-            savepoint_used: outcome.savepoint_used,
-            rollback_window_secs: 0,
-            expires_at: None,
-            completed_ops: outcome.completed_ops,
-            unsupported_legacy_count: plan.unsupported_legacy_rules.len(),
-            override_used: force_override,
-        }))
+        if let Some(ref rev) = outcome.rollback_revision {
+            let window_secs = task_st.rollback_window_secs;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(window_secs);
+            let expires_at_iso =
+                (Utc::now() + chrono::Duration::seconds(window_secs as i64)).to_rfc3339();
+            let detail = if force_override {
+                format!(
+                    "Applied {} op(s) with safety-gate override; awaiting confirmation within {}s",
+                    outcome.completed_ops.len(),
+                    window_secs
+                )
+            } else {
+                format!(
+                    "Applied {} op(s); awaiting connectivity confirmation within {}s",
+                    outcome.completed_ops.len(),
+                    window_secs
+                )
+            };
+            let _ = task_st
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_push_audit_status(
+                    audit_id,
+                    "applied",
+                    Some(rev),
+                    Some(&expires_at_iso),
+                    &detail,
+                );
+
+            let pending = PendingPush {
+                audit_id,
+                target_url_key: task_url_key,
+                rollback_revision: rev.clone(),
+                deadline,
+                state: PendingPushState::AwaitingConfirm,
+            };
+            task_st
+                .pending_pushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(task_target.id, pending);
+            staging_guard.disarmed = true;
+
+            // Background dead-man's-switch expiration tracker (marks audit row expired_unverified)
+            let bg_st = Arc::clone(&task_st);
+            let bg_tid = task_target.id;
+            let bg_rev = rev.clone();
+            let bg_audit = audit_id;
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                let should_mark = {
+                    let mut map = bg_st.pending_pushes.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(p) = map.get_mut(&bg_tid)
+                        && p.audit_id == bg_audit
+                        && p.rollback_revision == bg_rev
+                        && p.state == PendingPushState::AwaitingConfirm
+                    {
+                        p.state = PendingPushState::Expired;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_mark {
+                    let _ = bg_st
+                        .db
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .update_push_audit_status(
+                            bg_audit,
+                            "expired_unverified",
+                            Some(&bg_rev),
+                            None,
+                            "Confirmation window expired without confirmation; remote rollback was not independently verified. Re-sync firewall to confirm state.",
+                        );
+                }
+            });
+
+            let _ = tx.send(Ok(PushApplyResp {
+                audit_id,
+                target_id: task_target.id,
+                target_url: task_target.url,
+                mode: "applied".to_string(),
+                rollback_revision: Some(rev.clone()),
+                rollback_supported: true,
+                savepoint_used: outcome.savepoint_used,
+                rollback_window_secs: window_secs,
+                expires_at: Some(expires_at_iso),
+                completed_ops: outcome.completed_ops,
+                unsupported_legacy_count: legacy_count,
+                override_used: force_override,
+            }));
+        } else {
+            // Target applied directly without returning a rollback_revision (e.g. OPNsense 26.7+)
+            let detail = format!(
+                "Applied {} op(s) directly (target did not return a rollback_revision; no 60s auto-revert window active).",
+                outcome.completed_ops.len()
+            );
+            let _ = task_st
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_push_audit_status(audit_id, "confirmed", None, None, &detail);
+            let _ = tx.send(Ok(PushApplyResp {
+                audit_id,
+                target_id: task_target.id,
+                target_url: task_target.url,
+                mode: "confirmed".to_string(),
+                rollback_revision: None,
+                rollback_supported: false,
+                savepoint_used: outcome.savepoint_used,
+                rollback_window_secs: 0,
+                expires_at: None,
+                completed_ops: outcome.completed_ops,
+                unsupported_legacy_count: legacy_count,
+                override_used: force_override,
+            }));
+        }
+    });
+
+    match rx.await {
+        Ok(Ok(resp)) => Ok(Json(resp)),
+        Ok(Err(err)) => Err(err),
+        Err(_) => {
+            let _ = st
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_push_audit_status(
+                    audit_id,
+                    "outcome_unknown",
+                    None,
+                    None,
+                    "Push apply worker terminated unexpectedly; remote firewall state is unknown.",
+                );
+            Err((
+                StatusCode::BAD_GATEWAY,
+                "Push apply worker terminated unexpectedly; remote firewall state is unknown."
+                    .to_string(),
+            ))
+        }
     }
 }
 
@@ -3287,6 +3700,9 @@ async fn whatif_push_confirm(
     Json(req): Json<PushConfirmReq>,
 ) -> Result<Json<PushConfirmResp>, (StatusCode, String)> {
     check_csrf(&st, &headers)?;
+    if !st.live_push_enabled {
+        return Err((StatusCode::FORBIDDEN, LIVE_PUSH_DISABLED_MSG.to_string()));
+    }
     let rev = opnsense_client::validate_revision_token(&req.rollback_revision)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?
         .to_string();
@@ -3897,11 +4313,15 @@ async fn push_geoip_opnsense(
         }
     };
 
+    if !dry_run && !st.live_push_enabled {
+        return Err((StatusCode::FORBIDDEN, LIVE_PUSH_DISABLED_MSG.to_string()));
+    }
+
     let mut live_existing: Option<Vec<String>> = None;
-    if let Some(ref t) = target_opt {
-        if let Ok((k, s)) = opnsense_client::load_key_file(&t.key_file) {
-            live_existing = opnsense_client::fetch_geoip_alias_countries(&t.url, &k, &s, t.insecure_tls).await;
-        }
+    if let Some(ref t) = target_opt
+        && let Ok((k, s)) = st.load_target_key_file(&t.key_file)
+    {
+        live_existing = opnsense_client::fetch_geoip_alias_countries(&t.url, &k, &s, t.insecure_tls).await;
     }
 
     let (diff_source, baseline) = if let Some(remote) = live_existing {
@@ -3929,6 +4349,7 @@ async fn push_geoip_opnsense(
     if dry_run {
         return Ok(Json(serde_json::json!({
             "dry_run": true,
+            "live_push_enabled": st.live_push_enabled,
             "push_mode": push_mode,
             "will_push_alias": true,
             "will_push_rule": push_mode == "alias_and_rule",
@@ -3942,9 +4363,14 @@ async fn push_geoip_opnsense(
         })));
     }
 
+    if !st.live_push_enabled {
+        return Err((StatusCode::FORBIDDEN, LIVE_PUSH_DISABLED_MSG.to_string()));
+    }
+
     let target = target_opt
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "No OPNsense fleet target configured".into()))?;
-    let (key, secret) = opnsense_client::load_key_file(&target.key_file)
+    let (key, secret) = st
+        .load_target_key_file(&target.key_file)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let alias_res = opnsense_client::push_geoip_alias_to_opnsense(
         &target.url,
@@ -4086,11 +4512,15 @@ mod tests {
             active: Mutex::new(snap.clone()),
             csrf_token: token.clone(),
             auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            live_push_enabled: false,
             gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-1"),
             gitops_lock: tokio::sync::Mutex::new(()),
+            in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
             geoip_resolver: geoip::GeoIpResolver::load_default(),
             pending_pushes: Mutex::new(std::collections::HashMap::new()),
             rollback_window_secs: 60,
+            apply_timeout_secs: 15,
+            max_snapshots_per_host: db::DEFAULT_MAX_SNAPSHOTS_PER_HOST,
             key_dir_override: None,
         });
 
@@ -4335,11 +4765,15 @@ mod tests {
             active: Mutex::new(snap.clone()),
             csrf_token: token.clone(),
             auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            live_push_enabled: false,
             gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-1"),
             gitops_lock: tokio::sync::Mutex::new(()),
+            in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
             geoip_resolver: geoip::GeoIpResolver::load_default(),
             pending_pushes: Mutex::new(std::collections::HashMap::new()),
             rollback_window_secs: 60,
+            apply_timeout_secs: 15,
+            max_snapshots_per_host: db::DEFAULT_MAX_SNAPSHOTS_PER_HOST,
             key_dir_override: None,
         });
 
@@ -4786,11 +5220,15 @@ mod tests {
             active: Mutex::new(snap.clone()),
             csrf_token: token.clone(),
             auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            live_push_enabled: true,
             gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-3"),
             gitops_lock: tokio::sync::Mutex::new(()),
+            in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
             geoip_resolver: geoip::GeoIpResolver::load_default(),
             pending_pushes: Mutex::new(std::collections::HashMap::new()),
             rollback_window_secs: 2,
+            apply_timeout_secs: 15,
+            max_snapshots_per_host: db::DEFAULT_MAX_SNAPSHOTS_PER_HOST,
             key_dir_override: Some(key_dir.clone()),
         });
 
@@ -5125,11 +5563,15 @@ mod tests {
             active: Mutex::new(snap),
             csrf_token: token.clone(),
             auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            live_push_enabled: true,
             gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-4"),
             gitops_lock: tokio::sync::Mutex::new(()),
+            in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
             geoip_resolver: geoip::GeoIpResolver::load_default(),
             pending_pushes: Mutex::new(std::collections::HashMap::new()),
             rollback_window_secs: 60,
+            apply_timeout_secs: 15,
+            max_snapshots_per_host: db::DEFAULT_MAX_SNAPSHOTS_PER_HOST,
             key_dir_override: None,
         });
 
@@ -5302,11 +5744,15 @@ mod tests {
             active: Mutex::new(snap),
             csrf_token: csrf_token.clone(),
             auth: auth_cfg,
+            live_push_enabled: false,
             gitops_base_dir: gitops_root.clone(),
             gitops_lock: tokio::sync::Mutex::new(()),
+            in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
             geoip_resolver: geoip::GeoIpResolver::load_default(),
             pending_pushes: Mutex::new(std::collections::HashMap::new()),
             rollback_window_secs: 60,
+            apply_timeout_secs: 15,
+            max_snapshots_per_host: db::DEFAULT_MAX_SNAPSHOTS_PER_HOST,
             key_dir_override: None,
         });
 
@@ -5614,5 +6060,737 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&gitops_root);
+    }
+
+    #[tokio::test]
+    async fn http_live_push_disabled_by_default_blocks_apply_and_geoip_keeps_plan_available() {
+        let snap = parse_config_xml(SAMPLE_XML, "fixture:opnsense-sample.xml", "2026-12-24T00:00:00Z")
+            .unwrap();
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let snap_id = db.insert_with_xml(&snap, "Lab", Some(SAMPLE_XML)).unwrap();
+        let token = "test-csrf-livepush-gate".to_string();
+        let state = Arc::new(AppState {
+            db: Mutex::new(db),
+            active_id: Mutex::new(snap_id),
+            active: Mutex::new(snap.clone()),
+            csrf_token: token.clone(),
+            auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            live_push_enabled: false,
+            gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-5"),
+            gitops_lock: tokio::sync::Mutex::new(()),
+            in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
+            geoip_resolver: geoip::GeoIpResolver::load_default(),
+            pending_pushes: Mutex::new(std::collections::HashMap::new()),
+            rollback_window_secs: 60,
+            apply_timeout_secs: 15,
+            max_snapshots_per_host: db::DEFAULT_MAX_SNAPSHOTS_PER_HOST,
+            key_dir_override: None,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let app = build_app(state);
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // 1. Index HTML carries gateview-live-push meta tag ("disabled")
+        let idx_html = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(idx_html.contains("name=\"gateview-live-push\" content=\"disabled\""));
+
+        // 2. Dry-run /api/whatif/push-plan stays available (HTTP 200) and reports live_push_enabled=false
+        let plan_resp = client
+            .post(format!("{base}/api/whatif/push-plan"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "rules": snap.rules }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plan_resp.status(), StatusCode::OK);
+        let plan_json: serde_json::Value = plan_resp.json().await.unwrap();
+        assert_eq!(plan_json["live_push_enabled"], false);
+
+        // 3. Live /api/whatif/push-apply returns actionable HTTP 403 WITHOUT mentioning X-Gateview-Token
+        let apply_resp = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "rules": snap.rules }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(apply_resp.status(), StatusCode::FORBIDDEN);
+        let apply_msg = apply_resp.text().await.unwrap();
+        assert!(apply_msg.contains("GATEVIEW_ENABLE_LIVE_PUSH=1"), "got: {apply_msg}");
+        assert!(
+            !apply_msg.contains("X-Gateview-Token"),
+            "live-push 403 must not collide with CSRF rotation detector: {apply_msg}"
+        );
+
+        // 4. /api/whatif/push-confirm also returns HTTP 403 when disabled
+        let confirm_resp = client
+            .post(format!("{base}/api/whatif/push-confirm"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "target_id": 1, "rollback_revision": "rb-1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirm_resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. Geo-IP push dry_run=true returns HTTP 200 with live_push_enabled=false; dry_run=false returns HTTP 403
+        let geo_dry = client
+            .post(format!("{base}/api/geoip/push-opnsense"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "countries": ["RU"], "dry_run": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(geo_dry.status(), StatusCode::OK);
+        let geo_dry_json: serde_json::Value = geo_dry.json().await.unwrap();
+        assert_eq!(geo_dry_json["live_push_enabled"], false);
+
+        let geo_live = client
+            .post(format!("{base}/api/geoip/push-opnsense"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "countries": ["RU"], "dry_run": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(geo_live.status(), StatusCode::FORBIDDEN);
+        assert!(geo_live.text().await.unwrap().contains("GATEVIEW_ENABLE_LIVE_PUSH=1"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_fault_injection_truncated_apply_concurrent_staging_and_aborted_late_apply() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Fault mode for mock /apply:
+        // 0 = normal JSON with rollback_revision
+        // 1 = truncated HTTP 200 JSON body (`{"status":"OK","rollb`)
+        // 2 = empty HTTP 200 body (`""`)
+        // 3 = late response (sleeps 350ms before returning rollback_revision)
+        // 4 = stalled response past apply_timeout_secs (sleeps 2200ms)
+        struct FaultMock {
+            apply_mode: AtomicU8,
+            hold_add_rule: tokio::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+            add_rule_entered: Arc<tokio::sync::Notify>,
+            apply_entered: Arc<tokio::sync::Notify>,
+            calls: Mutex<Vec<String>>,
+        }
+        let fm = Arc::new(FaultMock {
+            apply_mode: AtomicU8::new(0),
+            hold_add_rule: tokio::sync::Mutex::new(None),
+            add_rule_entered: Arc::new(tokio::sync::Notify::new()),
+            apply_entered: Arc::new(tokio::sync::Notify::new()),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mock_app = Router::new()
+            .route(
+                "/api/firewall/filter/savepoint",
+                post({
+                    let fm = Arc::clone(&fm);
+                    move || async move {
+                        fm.calls.lock().unwrap().push("savepoint".into());
+                        (StatusCode::NOT_FOUND, Json(serde_json::json!({})))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/addRule",
+                post({
+                    let fm = Arc::clone(&fm);
+                    move || async move {
+                        fm.calls.lock().unwrap().push("addRule".into());
+                        let gate = fm.hold_add_rule.lock().await.clone();
+                        if let Some(notify) = gate {
+                            fm.add_rule_entered.notify_one();
+                            notify.notified().await;
+                        }
+                        Json(serde_json::json!({
+                            "result": "saved",
+                            "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/apply",
+                post({
+                    let fm = Arc::clone(&fm);
+                    move || async move {
+                        fm.calls.lock().unwrap().push("apply".into());
+                        fm.apply_entered.notify_one();
+                        match fm.apply_mode.load(Ordering::SeqCst) {
+                            1 => (StatusCode::OK, "{\"status\":\"OK\",\"rollb").into_response(),
+                            2 => (StatusCode::OK, "").into_response(),
+                            3 => {
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                Json(serde_json::json!({
+                                    "status": "OK",
+                                    "rollback_revision": "rb-late-42"
+                                }))
+                                .into_response()
+                            }
+                            4 => {
+                                tokio::time::sleep(Duration::from_millis(2200)).await;
+                                Json(serde_json::json!({
+                                    "status": "OK",
+                                    "rollback_revision": "rb-toolate"
+                                }))
+                                .into_response()
+                            }
+                            _ => Json(serde_json::json!({
+                                "status": "OK",
+                                "rollback_revision": "rb-normal-1"
+                            }))
+                            .into_response(),
+                        }
+                    }
+                }),
+            );
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_url = format!("http://{mock_addr}");
+        let mock_task = tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        // Raw TCP server that sends HTTP 200 with Content-Length: 100 and closes after 12 bytes (TCP mid-body EOF)
+        let raw_tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_tcp_addr = raw_tcp_listener.local_addr().unwrap();
+        let raw_tcp_url = format!("http://{raw_tcp_addr}");
+        let raw_tcp_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = raw_tcp_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/savepoint") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    } else if req.contains("/addRule") {
+                        let body = r#"{"result":"saved","uuid":"bbbbbbbb-1111-2222-3333-444444444444"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/apply") {
+                        // Send 200 OK claiming 100 bytes, write only 14 bytes, then drop socket!
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"status\":\"OK\"")
+                            .await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let key_dir = std::env::temp_dir().join(format!(
+            "gateview-fault-keydir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&key_dir);
+        std::fs::create_dir_all(&key_dir).unwrap();
+        let key_file_path = key_dir.join("fault-opn.txt");
+        std::fs::write(&key_file_path, "key=FAULT_KEY\nsecret=FAULT_SECRET\n").unwrap();
+
+        let base_snap = FirewallSnapshot {
+            platform: Platform::OpnSense,
+            source: format!("opnsense-api:{mock_addr}"),
+            hostname: mock_addr.to_string(),
+            captured_at: "2026-12-24T00:00:00Z".into(),
+            interfaces: vec![Interface {
+                id: "lan".into(),
+                name: "LAN".into(),
+                device: "em1".into(),
+                enabled: true,
+                cidr: Some("10.0.10.1/24".into()),
+                ip_address: Some("10.0.10.1".into()),
+                vlan_tag: None,
+                status: Some("up".into()),
+            }],
+            aliases: std::collections::HashMap::new(),
+            nat_rules: vec![],
+            rules: vec![FilterRule {
+                id: "14c59bec-d449-4e93-a089-a3de39db026e".into(),
+                order: 1,
+                enabled: true,
+                floating: false,
+                automatic: false,
+                quick: true,
+                action: RuleAction::Pass,
+                interface: "lan".into(),
+                direction: Direction::In,
+                ip_family: IpFamily::Inet,
+                protocol: "any".into(),
+                src: "lan".into(),
+                src_not: false,
+                src_port: None,
+                dst: "any".into(),
+                dst_not: false,
+                dst_port: None,
+                gateway: None,
+                log: false,
+                description: "Allow LAN".into(),
+                stats: None,
+            }],
+            active_states: None,
+            state_limit: None,
+            hosts: vec![],
+        };
+
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let snap_id = db.insert(&base_snap, "Lab").unwrap();
+        let tid_main = db
+            .insert_target("Lab", "Main", &mock_url, key_file_path.to_str().unwrap(), false, 0, "")
+            .unwrap();
+        // Second target pointing at the SAME normalized URL to verify cross-target URL lock
+        let tid_alias = db
+            .insert_target("Lab", "Alias", &format!("{mock_url}/"), key_file_path.to_str().unwrap(), false, 0, "")
+            .unwrap();
+        let tid_raw_tcp = db
+            .insert_target("Lab", "RawTCP", &raw_tcp_url, key_file_path.to_str().unwrap(), false, 0, "")
+            .unwrap();
+
+        let token = "test-csrf-fault-inj".to_string();
+        let state = Arc::new(AppState {
+            db: Mutex::new(db),
+            active_id: Mutex::new(snap_id),
+            active: Mutex::new(base_snap.clone()),
+            csrf_token: token.clone(),
+            auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            live_push_enabled: true,
+            gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-6"),
+            gitops_lock: tokio::sync::Mutex::new(()),
+            in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
+            geoip_resolver: geoip::GeoIpResolver::load_default(),
+            pending_pushes: Mutex::new(std::collections::HashMap::new()),
+            rollback_window_secs: 1,
+            apply_timeout_secs: 1,
+            max_snapshots_per_host: db::DEFAULT_MAX_SNAPSHOTS_PER_HOST,
+            key_dir_override: Some(key_dir.clone()),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let app = build_app(Arc::clone(&state));
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Draft adding 1 new rule
+        let mut add_rules = base_snap.rules.clone();
+        add_rules.push(FilterRule {
+            id: "draft-new-1".into(),
+            order: 2,
+            enabled: true,
+            floating: false,
+            automatic: false,
+            quick: true,
+            action: RuleAction::Block,
+            interface: "wan".into(),
+            direction: Direction::In,
+            ip_family: IpFamily::Inet,
+            protocol: "tcp".into(),
+            src: "198.51.100.0/24".into(),
+            src_not: false,
+            src_port: None,
+            dst: "any".into(),
+            dst_not: false,
+            dst_port: Some("23".into()),
+            gateway: None,
+            log: true,
+            description: "Block Telnet".into(),
+            stats: None,
+        });
+
+        // ---- Fault Test (a): Truncated HTTP 200 JSON, Empty HTTP 200, AND Raw TCP mid-body EOF -> outcome_unknown: true ----
+        // Also verify fail-closed HTTP 409 lock on OutcomeUnknown until target is re-synced.
+        for mode in [1u8, 2u8] {
+            state.pending_pushes.lock().unwrap().clear();
+            fm.apply_mode.store(mode, Ordering::SeqCst);
+            let resp = client
+                .post(format!("{base}/api/whatif/push-apply"))
+                .header("X-Gateview-Token", &token)
+                .json(&serde_json::json!({ "rules": add_rules, "target_id": tid_main }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "mode={mode}");
+            let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+            assert_eq!(body["outcome_unknown"], true, "mode={mode}: {body}");
+            assert_eq!(body["apply_called"], true, "mode={mode}: {body}");
+            let latest_audit = state.db.lock().unwrap().list_push_audit(1).unwrap().pop().unwrap();
+            assert_eq!(latest_audit.mode, "outcome_unknown", "mode={mode}");
+
+            // Fail-closed: a second push-apply while OutcomeUnknown MUST be rejected with 409 until re-sync
+            let blocked_retry = client
+                .post(format!("{base}/api/whatif/push-apply"))
+                .header("X-Gateview-Token", &token)
+                .json(&serde_json::json!({ "rules": add_rules, "target_id": tid_main }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(blocked_retry.status(), StatusCode::CONFLICT, "OutcomeUnknown must block retry");
+            assert!(blocked_retry.text().await.unwrap().contains("unknown apply outcome"));
+        }
+
+        // Raw TCP mid-body EOF on HTTP 200 /apply
+        state.pending_pushes.lock().unwrap().clear();
+        let tcp_resp = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "rules": add_rules,
+                "target_id": tid_raw_tcp,
+                "allow_target_mismatch": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tcp_resp.status(), StatusCode::BAD_GATEWAY);
+        let tcp_body: serde_json::Value = serde_json::from_str(&tcp_resp.text().await.unwrap()).unwrap();
+        assert_eq!(tcp_body["outcome_unknown"], true, "raw TCP EOF: {tcp_body}");
+        assert_eq!(tcp_body["apply_called"], true);
+        state.pending_pushes.lock().unwrap().clear();
+
+        // ---- Fault Test (b): Concurrent Staging push requests -> HTTP 409 Conflict (same target AND same URL alias) ----
+        fm.apply_mode.store(0, Ordering::SeqCst);
+        let release_add = Arc::new(tokio::sync::Notify::new());
+        *fm.hold_add_rule.lock().await = Some(Arc::clone(&release_add));
+
+        let c1 = client.clone();
+        let base1 = base.clone();
+        let tok1 = token.clone();
+        let rules1 = add_rules.clone();
+        let req1_handle = tokio::spawn(async move {
+            c1.post(format!("{base1}/api/whatif/push-apply"))
+                .header("X-Gateview-Token", &tok1)
+                .json(&serde_json::json!({ "rules": rules1, "target_id": tid_main }))
+                .send()
+                .await
+                .unwrap()
+        });
+        // Wait until Request 1 is actively inside addRule (target is in PendingPushState::Staging)
+        fm.add_rule_entered.notified().await;
+
+        let calls_before_dup = fm.calls.lock().unwrap().len();
+        let dup_same_id = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "rules": add_rules, "target_id": tid_main }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_same_id.status(), StatusCode::CONFLICT);
+        assert!(dup_same_id.text().await.unwrap().contains("currently staging"));
+
+        let dup_alias_url = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "rules": add_rules, "target_id": tid_alias }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_alias_url.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            fm.calls.lock().unwrap().len(),
+            calls_before_dup,
+            "Conflicting concurrent requests must make ZERO outbound OPNsense calls"
+        );
+
+        // Release Request 1 and wait for it to finish and its 1s rollback window to expire
+        *fm.hold_add_rule.lock().await = None;
+        release_add.notify_one();
+        let r1 = req1_handle.await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        // ---- Fault Test (c): Aborted client mid-/apply + late OPNsense response, AND stalled apply timeout ----
+        // Subcase c1: Client disconnects 50ms after /apply starts while OPNsense responds 350ms later
+        fm.apply_mode.store(3, Ordering::SeqCst);
+        let c_abort = client.clone();
+        let base_abort = base.clone();
+        let tok_abort = token.clone();
+        let rules_abort = add_rules.clone();
+        let aborted_req = tokio::spawn(async move {
+            let _ = c_abort
+                .post(format!("{base_abort}/api/whatif/push-apply"))
+                .header("X-Gateview-Token", &tok_abort)
+                .json(&serde_json::json!({ "rules": rules_abort, "target_id": tid_main }))
+                .send()
+                .await;
+        });
+        fm.apply_entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        aborted_req.abort(); // Simulate browser tab close / client abort mid-/apply!
+
+        // Wait for late OPNsense response (350ms) to arrive at detached server task
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Detached task MUST have recorded rollback_revision `rb-late-42` and locked the target during rollback window!
+        let during_late_window = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "rules": add_rules, "target_id": tid_main }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            during_late_window.status(),
+            StatusCode::CONFLICT,
+            "Late apply response after client abort must still guard rollback window"
+        );
+        let audit_after_late = state.db.lock().unwrap().list_push_audit(1).unwrap().pop().unwrap();
+        assert_eq!(audit_after_late.mode, "applied");
+        assert_eq!(audit_after_late.rollback_revision.as_deref(), Some("rb-late-42"));
+
+        // After 1s rollback window expires, audit row transitions cleanly to expired_unverified (never stuck at pending!)
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let audit_expired = state.db.lock().unwrap().list_push_audit(1).unwrap().pop().unwrap();
+        assert_eq!(audit_expired.mode, "expired_unverified");
+
+        // Subcase c2: Mock OPNsense stalls past apply_timeout_secs (1s) -> outcome_unknown: true
+        fm.apply_mode.store(4, Ordering::SeqCst);
+        let slow_resp = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "rules": add_rules, "target_id": tid_main }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slow_resp.status(), StatusCode::BAD_GATEWAY);
+        let slow_body: serde_json::Value = serde_json::from_str(&slow_resp.text().await.unwrap()).unwrap();
+        assert_eq!(slow_body["outcome_unknown"], true);
+        let audit_slow = state.db.lock().unwrap().list_push_audit(1).unwrap().pop().unwrap();
+        assert_eq!(audit_slow.mode, "outcome_unknown");
+
+        server_task.abort();
+        mock_task.abort();
+        raw_tcp_task.abort();
+        let _ = std::fs::remove_dir_all(&key_dir);
+    }
+
+    #[tokio::test]
+    async fn http_expired_session_cookie_redirects_with_expired_flag_and_clears_cookie() {
+        let snap = parse_config_xml(SAMPLE_XML, "fixture:opnsense-sample.xml", "2026-12-24T00:00:00Z")
+            .unwrap();
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let snap_id = db.insert_with_xml(&snap, "Lab", Some(SAMPLE_XML)).unwrap();
+        let auth_cfg = Arc::new(
+            auth::AuthConfig::from_env_values(
+                "0.0.0.0:8787",
+                Some("gv-expiry-test-token-0123456789".to_string()),
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let state = Arc::new(AppState {
+            db: Mutex::new(db),
+            active_id: Mutex::new(snap_id),
+            active: Mutex::new(snap),
+            csrf_token: "test-csrf-exp".into(),
+            auth: auth_cfg,
+            live_push_enabled: false,
+            gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-7"),
+            gitops_lock: tokio::sync::Mutex::new(()),
+            in_flight_syncs: Mutex::new(std::collections::HashSet::new()),
+            geoip_resolver: geoip::GeoIpResolver::load_default(),
+            pending_pushes: Mutex::new(std::collections::HashMap::new()),
+            rollback_window_secs: 60,
+            apply_timeout_secs: 15,
+            max_snapshots_per_host: db::DEFAULT_MAX_SNAPSHOTS_PER_HOST,
+            key_dir_override: None,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let app = build_app(state);
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Fresh visit without cookie -> /login (no expired banner)
+        let fresh = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(fresh.status(), StatusCode::FOUND);
+        assert_eq!(
+            fresh.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+
+        // 2. Stale/expired/wrong-key session cookie (simulating 24h expiry or container restart) -> /login?error=expired + Set-Cookie clear
+        let stale = client
+            .get(format!("{base}/"))
+            .header(
+                header::COOKIE,
+                "gateview_session=v1.1000.2000.0123456789abcdef.invalid_sig_after_restart",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::FOUND);
+        assert_eq!(
+            stale.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/login?error=expired")
+        );
+        let set_cookie = stale
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.contains("Max-Age=0"), "stale cookie must be cleared: {set_cookie}");
+
+        // 3. /login?error=expired renders clear explanation under strict CSP
+        let login_exp = client
+            .get(format!("{base}/login?error=expired"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_exp.status(), StatusCode::OK);
+        let html = login_exp.text().await.unwrap();
+        assert!(html.contains("Your session expired or the server restarted"));
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn sync_coalescing_deduplicates_same_day_clean_polls_preserves_resets_and_drift() {
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let tid = db
+            .insert_target("Lab", "Edge", "https://10.0.0.1", "/tmp/k", false, 60, "")
+            .unwrap();
+
+        let mk_snap = |ts: &str, evals: u64, packets: u64, has_stats: bool, log: bool| FirewallSnapshot {
+            platform: Platform::OpnSense,
+            source: "opnsense-api:10.0.0.1".into(),
+            hostname: "10.0.0.1".into(),
+            captured_at: ts.into(),
+            interfaces: vec![],
+            aliases: std::collections::HashMap::new(),
+            nat_rules: vec![],
+            rules: vec![FilterRule {
+                id: "11111111-2222-3333-4444-555555555555".into(),
+                order: 1,
+                enabled: true,
+                floating: false,
+                automatic: false,
+                quick: true,
+                action: RuleAction::Pass,
+                interface: "lan".into(),
+                direction: Direction::In,
+                ip_family: IpFamily::Inet,
+                protocol: "tcp".into(),
+                src: "lan".into(),
+                src_not: false,
+                src_port: None,
+                dst: "any".into(),
+                dst_not: false,
+                dst_port: Some("443".into()),
+                gateway: None,
+                log,
+                description: "HTTPS".into(),
+                stats: if has_stats {
+                    Some(RuleStats {
+                        evaluations: evals,
+                        packets,
+                        bytes: packets * 64,
+                        states: 0,
+                    })
+                } else {
+                    None
+                },
+            }],
+            active_states: None,
+            state_limit: None,
+            hosts: vec![],
+        };
+
+        let mut target = db.get_target(tid).unwrap().unwrap();
+        // Poll 1 (Day 1 baseline): inserted as #1
+        let s1 = mk_snap("2026-12-01T00:00:00Z", 100, 0, true, false);
+        let (id1, coal1) = persist_synced_snapshot(&db, &target, &s1, None, "clean").unwrap();
+        assert!(!coal1);
+        db.update_target_sync(tid, &s1.captured_at, id1, 90, 0, "clean", "").unwrap();
+        target.last_snapshot_id = Some(id1);
+
+        // Poll 2 (Day 1 01:00): NOT coalesced because baseline #1 must never be overwritten (keeps >=2 stat snapshots)
+        let s2 = mk_snap("2026-12-01T01:00:00Z", 200, 0, true, false);
+        let (id2, coal2) = persist_synced_snapshot(&db, &target, &s2, Some(&s1), "clean").unwrap();
+        assert!(!coal2);
+        assert_ne!(id2, id1);
+        db.update_target_sync(tid, &s2.captured_at, id2, 90, 0, "clean", "").unwrap();
+        target.last_snapshot_id = Some(id2);
+
+        // Poll 3 (Day 1 02:00): COALESCED in-place onto #2!
+        let s3 = mk_snap("2026-12-01T02:00:00Z", 350, 0, true, false);
+        let (id3, coal3) = persist_synced_snapshot(&db, &target, &s3, Some(&s2), "clean").unwrap();
+        assert!(coal3, "Same-day clean poll with earlier anchor must coalesce in-place");
+        assert_eq!(id3, id2);
+        assert_eq!(db.list().unwrap().len(), 2);
+
+        // Poll 4 (Day 1 03:00 — transient ruleStats outage -> stats: None): MUST NOT coalesce (preserve live counters!)
+        let s4_nostats = mk_snap("2026-12-01T03:00:00Z", 0, 0, false, false);
+        let (id4, coal4) = persist_synced_snapshot(&db, &target, &s4_nostats, Some(&s3), "clean").unwrap();
+        assert!(!coal4, "Transient stats outage must NOT overwrite live stats snapshot");
+        assert_ne!(id4, id2);
+
+        // Poll 5 (Day 1 04:00 — counter reset / reboot, evals dropped 350 -> 20): MUST NOT coalesce!
+        let s5_reboot = mk_snap("2026-12-01T04:00:00Z", 20, 0, true, false);
+        let (id5, coal5) = persist_synced_snapshot(&db, &target, &s5_reboot, Some(&s3), "clean").unwrap();
+        assert!(!coal5, "Counter drop (reboot) must NOT coalesce");
+        assert_ne!(id5, id2);
+
+        // Poll 6 (Day 1 05:00 — rule.log toggled, which diff_snapshots ignores!): MUST NOT coalesce!
+        let s6_log = mk_snap("2026-12-01T05:00:00Z", 400, 0, true, true);
+        let (id6, coal6) = persist_synced_snapshot(&db, &target, &s6_log, Some(&s3), "clean").unwrap();
+        assert!(!coal6, "Structural rule field change (log flag) must NOT coalesce");
+        assert_ne!(id6, id2);
+
+        // Poll 7 (Day 2 00:00 — new UTC day): MUST NOT coalesce!
+        let s7_day2 = mk_snap("2026-12-02T00:00:00Z", 500, 0, true, false);
+        let (id7, coal7) = persist_synced_snapshot(&db, &target, &s7_day2, Some(&s3), "clean").unwrap();
+        assert!(!coal7, "New UTC day must create a fresh daily checkpoint");
+        assert_ne!(id7, id2);
     }
 }

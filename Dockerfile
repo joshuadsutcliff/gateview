@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
+
+ARG BUILDARCH
+ARG TARGETARCH
 
 WORKDIR /build
 
@@ -11,8 +14,35 @@ COPY crates/ crates/
 COPY web/ web/
 COPY fixtures/ fixtures/
 
-RUN cargo build --release --locked --bin gateview-server \
-    && strip /build/target/release/gateview-server
+# Build natively when host == target; cross-compile natively on $BUILDPLATFORM when
+# targeting a foreign arch (e.g. linux/amd64 from Apple Silicon or linux/arm64 for Pi 5)
+# so gcc/cc-rs (ring, rusqlite) never hits QEMU user-mode SIGSEGV or 10x emulation slowdown.
+RUN set -eux; \
+    if [ -z "${TARGETARCH:-}" ] || [ "${BUILDARCH:-}" = "${TARGETARCH}" ]; then \
+        cargo build --release --locked --bin gateview-server; \
+        cp /build/target/release/gateview-server /build/gateview-server; \
+        strip /build/gateview-server; \
+    elif [ "${TARGETARCH}" = "amd64" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross && rm -rf /var/lib/apt/lists/*; \
+        rustup target add x86_64-unknown-linux-gnu; \
+        CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+        AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+        cargo build --release --locked --target x86_64-unknown-linux-gnu --bin gateview-server; \
+        cp /build/target/x86_64-unknown-linux-gnu/release/gateview-server /build/gateview-server; \
+        x86_64-linux-gnu-strip /build/gateview-server; \
+    elif [ "${TARGETARCH}" = "arm64" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross && rm -rf /var/lib/apt/lists/*; \
+        rustup target add aarch64-unknown-linux-gnu; \
+        CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+        AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+        cargo build --release --locked --target aarch64-unknown-linux-gnu --bin gateview-server; \
+        cp /build/target/aarch64-unknown-linux-gnu/release/gateview-server /build/gateview-server; \
+        aarch64-linux-gnu-strip /build/gateview-server; \
+    else \
+        echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; \
+    fi
 
 FROM debian:bookworm-slim AS runtime
 
@@ -26,7 +56,7 @@ RUN apt-get update \
     && chmod 0750 /data /gitops \
     && chmod 0700 /home/gateview/.config/gateview
 
-COPY --from=builder /build/target/release/gateview-server /usr/local/bin/gateview-server
+COPY --from=builder /build/gateview-server /usr/local/bin/gateview-server
 RUN ln -s /usr/local/bin/gateview-server /usr/local/bin/gateview
 
 USER 10001:10001

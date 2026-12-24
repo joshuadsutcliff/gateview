@@ -1,40 +1,28 @@
 # Troubleshooting and FAQ
 
+## Live OPNsense Push Returns HTTP 403
+
+Live firewall mutations (`/api/whatif/push-apply`, `/api/whatif/push-confirm`, and live `/api/geoip/push-opnsense`) are **Experimental** and disabled by default to prevent accidental lockouts. Dry-run planning (`push-plan`) and **Export Patched XML** work without the flag. To opt in, start Gateview with `GATEVIEW_ENABLE_LIVE_PUSH=1`.
+
+## Gateview Refuses to Start on `0.0.0.0:8787`
+
+Non-loopback binds fail closed by design. Set `GATEVIEW_AUTH_TOKEN` (16+ characters recommended) or `GATEVIEW_TRUST_PROXY_USER_HEADER` (for example `Tailscale-User-Login` behind Tailscale Serve), or bind `127.0.0.1:8787` for local-only use.
+
 ## OPNsense API Connection Fails With TLS Error
 
-OPNsense uses a self-signed web GUI certificate by default. Gateview verifies TLS certificates strictly unless you opt in.
-
-- **Recommended:** Trust your internal CA on your workstation or issue a valid certificate for your firewall's management FQDN.
-- **Lab / quick test:** Check **Allow self-signed / insecure TLS** in the Connect dialog or target settings.
-
-## OPNsense API Returns 401 or 403
-
-Ensure the OPNsense API user belongs to a group with read access to:
-
-- Firewall filter rules and aliases (`/api/firewall/filter/*`, `/api/firewall/alias/*`)
-- Diagnostics firewall log (`/api/diagnostics/firewall/log`) for **Geo-IP Live**
-- Write access to firewall aliases and filter rules only if you plan to push `Gateview_GeoIP_Block`
-
-Also verify your key file in `~/.config/gateview/` uses the exact `key=...` and `secret=...` format with no surrounding quotes.
+OPNsense uses a self-signed GUI certificate by default. Trust your internal CA on your workstation (recommended), or explicitly check **Allow self-signed / insecure TLS** on the target.
 
 ## Geo-IP Shows `UNKNOWN` for Public IPs
 
-Gateview never queries external Geo-IP web services. Download MaxMind's free `GeoLite2-Country.mmdb`, place it at `~/.config/gateview/GeoLite2-Country.mmdb` (or point `GATEVIEW_GEOIP_MMDB` to it), and restart Gateview.
+Gateview never sends IP addresses to external APIs. Place MaxMind's `GeoLite2-Country.mmdb` at `~/.config/gateview/GeoLite2-Country.mmdb` (or set `GATEVIEW_GEOIP_MMDB`) and restart Gateview.
 
-## Port `8787` Is Already in Use
+## Session Expired While Editing in What-If Sandbox
 
-If another Gateview process is running, launching Gateview again opens a browser tab to the existing instance. If another local service owns port `8787`, launch Gateview on another port:
+Session cookies expire after 24 hours (or when a Docker container restarts with a fresh signing key). If your session expires while What-If Sandbox is active, Gateview preserves your in-memory edits and prompts you before reloading so work is not lost.
 
-```bash
-GATEVIEW_BIND=127.0.0.1:8899 ./gateview
-```
+## Known Limits (`v0.9.0`)
 
-## Audit Reports "Unresolved External Alias"
-
-URL Table aliases (such as Spamhaus DROP feeds or dynamic Geo-IP lists) are fetched dynamically by OPNsense and are not embedded inside offline `config.xml` backups. Gateview flags these explicitly as `LOW` informational findings rather than pretending to expand unknown CIDR lists.
-
-## Known Limits
-
-- **IPv4-primary evaluation:** Core CIDR containment and matrix verdicts focus on IPv4 subnets and aliases; complex IPv6 link-local or dynamic prefix delegations may appear simplified.
-- **Stateful vs. stateless edge cases:** Gateview models rule-match evaluation and inbound NAT/RDR rewrites; runtime state-table entries (`pfctl -ss`) and asymmetric routing outside the firewall are not simulated offline.
-- **pfSense live REST API:** pfSense support is full-featured via `config.xml` upload and lossless XML write-back; live REST API sync targets OPNsense's official API.
+- **Experimental live OPNsense push:** Verified thoroughly against mock HTTP fault harnesses (truncated bodies, concurrent pushes, aborted apply, rollback timers) and gated behind `GATEVIEW_ENABLE_LIVE_PUSH=1` until exercised on live OPNsense 26.x hardware.
+- **Vendor write scope:** Lossless XML write-back supports OPNsense and pfSense XML snapshots; live push targets OPNsense MVC rules only. UniFi, MikroTik, EdgeRouter/VyOS, Proxmox, `nftables`/`ufw`, and Tailscale configs run in read-only analysis and in-memory What-If mode.
+- **Git-Ops remote SSH push:** Local sanitized Git-Ops commits are fully verified (including UID `10001` Docker under read-only rootfs). Optional `auto_push` to a remote SSH repository defaults to `false` and has not been tested against live remote SSH servers.
+- **Stateful runtime edge cases:** Offline analysis evaluates rule precedence and inbound NAT/RDR rewrites; live kernel state-table entries (`pfctl -ss`) are not simulated offline.

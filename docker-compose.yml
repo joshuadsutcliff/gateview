@@ -20,6 +20,8 @@ services:
       # GATEVIEW_TRUSTED_PROXY_IPS: "127.0.0.1,::1"
       # Optional: force Secure flag on session cookies when behind HTTPS reverse proxy.
       # GATEVIEW_COOKIE_SECURE: "1"
+      # Optional (Experimental): opt in to live OPNsense MVC / Geo-IP pushes (disabled by default; dry-run previews always work).
+      # GATEVIEW_ENABLE_LIVE_PUSH: "1"
       # Optional: seed initial live OPNsense target on first boot.
       # GATEVIEW_OPNSENSE_URL: "https://10.0.0.1"
       # GATEVIEW_API_KEY_FILE: "/home/gateview/.config/gateview/opnsense-apikey.txt"

@@ -1424,9 +1424,17 @@ pub fn parse_ufw(
         let mut matched_marker = None;
         for (marker, act, dir, rate_lim) in &action_markers {
             if let Some(pos) = body.find(marker) {
-                let before_ok = pos == 0 || body[..pos].ends_with(' ');
+                let before_ok = pos == 0
+                    || body[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace);
                 let after_idx = pos + marker.len();
-                let after_ok = after_idx == body.len() || body[after_idx..].starts_with(' ');
+                let after_ok = after_idx == body.len()
+                    || body[after_idx..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_whitespace);
                 if before_ok && after_ok {
                     matched_marker = Some((pos, after_idx, act.clone(), dir.clone(), *rate_lim));
                     break;
