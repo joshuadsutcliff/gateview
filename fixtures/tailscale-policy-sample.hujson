@@ -1,0 +1,58 @@
+// Tailscale Synthetic Tailnet Policy (HuJSON)
+/* Uses RFC 6598 CGNAT 100.64.x.y and RFC 1918 documentation ranges only */
+{
+  "hosts": {
+    "bastion01": "100.64.0.10",
+    "prod-db01": "100.64.0.20",
+    "corp-lan": "10.50.0.0/16",
+  },
+  "groups": {
+    "group:sre": [
+      "alice@example.com",
+      "bob@example.com",
+    ],
+    "group:dev": [
+      "carol@example.com",
+    ],
+  },
+  "tagOwners": {
+    "tag:prod": ["group:sre"],
+    "tag:staging": ["group:sre", "group:dev"],
+    "tag:monitoring": ["group:sre"],
+  },
+  // Legacy ACL entries (union-of-allows with implicit default deny)
+  "acls": [
+    {
+      // SRE can administer prod over SSH and HTTPS
+      "action": "accept",
+      "src": ["group:sre"],
+      "dst": ["tag:prod:22,443", "prod-db01:5432"],
+    },
+    {
+      "action": "accept",
+      "src": ["group:dev"],
+      "dst": ["tag:staging:22,80,443"],
+    },
+    {
+      "action": "accept",
+      "src": ["tag:monitoring"],
+      "dst": ["tag:prod:9100", "tag:staging:9100"],
+    },
+  ],
+  // Modern Grants syntax with protocol scoping and app capabilities
+  "grants": [
+    {
+      "src": ["group:sre"],
+      "dst": ["corp-lan"],
+      "ip": ["tcp:443", "tcp:22"],
+    },
+    {
+      "src": ["group:dev"],
+      "dst": ["bastion01"],
+      "ip": ["tcp:22"],
+      "app": {
+        "example.com/cap/audit": [{"role": "developer"}],
+      },
+    },
+  ],
+}

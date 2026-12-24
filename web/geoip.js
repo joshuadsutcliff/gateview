@@ -1212,7 +1212,9 @@ function renderGeoLogs() {
     if (GEO_STATE.logFilter === 'staged' && !GEO_STATE.blocked.has(ev.country_code)) return false;
     if (GEO_STATE.countryFilter && ev.country_code !== GEO_STATE.countryFilter) return false;
     if (q) {
-      const hay = `${ev.src_ip} ${ev.dst_ip} ${ev.dst_port} ${ev.country_code} ${ev.country_name} ${ev.asn || ''} ${ev.rule_label} ${ev.interface}`.toLowerCase();
+      const srcHost = typeof window.lookupHost === 'function' ? window.lookupHost(ev.src_ip) : null;
+      const dstHost = typeof window.lookupHost === 'function' ? window.lookupHost(ev.dst_ip) : null;
+      const hay = `${ev.src_ip} ${srcHost?.hostname || ''} ${srcHost?.domain || ''} ${ev.dst_ip} ${dstHost?.hostname || ''} ${dstHost?.domain || ''} ${ev.dst_port} ${ev.country_code} ${ev.country_name} ${ev.asn || ''} ${ev.rule_label} ${ev.interface}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1226,13 +1228,17 @@ function renderGeoLogs() {
         const geoCell = clickable
           ? `<button type="button" class="chip chip-btn ${staged ? 'chip-staged' : ''}" data-geo-filter-cc="${escHtml(ev.country_code)}" title="Filter logs by ${escHtml(ev.country_name)}">${escHtml(ev.country_code)}${staged ? ' ★' : ''}</button>`
           : `<span class="chip text-muted">${escHtml(ev.country_code)}</span>`;
+        const srcHost = typeof window.lookupHost === 'function' ? window.lookupHost(ev.src_ip) : null;
+        const dstHost = typeof window.lookupHost === 'function' ? window.lookupHost(ev.dst_ip) : null;
+        const srcBadge = srcHost ? ` <span class="host-badge" title="${escHtml(srcHost.display || srcHost.hostname)} (${escHtml(srcHost.source)})">${escHtml(srcHost.hostname)}</span>` : '';
+        const dstBadge = dstHost ? ` <span class="host-badge" title="${escHtml(dstHost.display || dstHost.hostname)} (${escHtml(dstHost.source)})">${escHtml(dstHost.hostname)}</span>` : '';
         return `<tr>
           <td data-label="Act"><span class="badge b-${escHtml(ev.action)}">${escHtml(ev.action)}</span></td>
           <td data-label="Geo">${geoCell}</td>
           <td data-label="Flow" class="mono" style="font-size:11px; line-height:1.35;">
             <div class="cell-flow-stack">
-              <div>${escHtml(ev.src_ip)}</div>
-              <div class="text-muted geo-flow-dst">→ ${escHtml(ev.dst_ip)}:${escHtml(ev.dst_port || '*')}</div>
+              <div>${escHtml(ev.src_ip)}${srcBadge}</div>
+              <div class="text-muted geo-flow-dst">→ ${escHtml(ev.dst_ip)}:${escHtml(ev.dst_port || '*')}${dstBadge}</div>
             </div>
           </td>
           <td data-label="Rule" class="col-desc" style="font-size:11px;">${escHtml(ev.rule_label || '-')}</td>

@@ -1,28 +1,47 @@
+mod auth;
 mod db;
 mod geoip;
+mod gitops;
+mod mcp;
 mod opnsense_client;
 
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use chrono::{DateTime, Utc};
-use db::{AlertSettings, FleetTarget, SnapshotDb, SnapshotSummary};
+use db::{AlertSettings, FleetTarget, GitOpsSettings, PushAuditEntry, SnapshotDb, SnapshotSummary};
 use pf_core::{
+    activity::{RuleActivity, compute_rule_activity},
+    assertions::{
+        ASSERTIONS_SCHEMA_V1, AssertionReport, AssertionTransition, PolicyAssertion,
+        PolicyAssertionInput, diff_assertion_reports, evaluate_assertions,
+        import_assertions_json_with_ids, validate_assertion_input,
+    },
     audit::audit_snapshot_with_profile,
+    consolidate::{ConsolidationCandidate, find_consolidation_candidates},
     diff::diff_snapshots,
     eval::simulate_packet,
-    matrix::{build_topology_graph, build_zone_matrix},
+    exposure::{ExposureBoard, build_exposure_board},
+    hosts::{HostDirectory, HostRecord, parse_hosts_import_json},
+    matrix::{build_topology_graph_with_activity, build_zone_matrix},
     model::*,
+    parse_config::parse_firewall_config,
     parse_xml::parse_config_xml,
-    write_xml::{XmlPatchSummary, patch_config_xml},
+    push_plan::{
+        ExposureDelta, LivePushPlan, PushOperation, build_live_push_plan_with_hosts,
+        compute_exposure_delta,
+    },
+    write_xml::{XmlPatchSummary, patch_snapshot_xml},
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tower_http::compression::CompressionLayer;
@@ -34,17 +53,91 @@ const APP_JS: &str = include_str!("../../../web/app.js");
 const TOPOLOGY_JS: &str = include_str!("../../../web/topology.js");
 const WORLD_110M_JS: &str = include_str!("../../../web/world-110m.js");
 const GEOIP_JS: &str = include_str!("../../../web/geoip.js");
-const SAMPLE_XML: &str = include_str!("../../../fixtures/opnsense-sample.xml");
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
+pub(crate) const SAMPLE_XML: &str = include_str!("../../../fixtures/opnsense-sample.xml");
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
 const REPORT_PRINT_SCRIPT: &str = "document.getElementById('printReportBtn')?.addEventListener('click',function(){window.print();});";
 const REPORT_CSP_HEADER: &str = "default-src 'none'; script-src 'sha256-n/CnSBa2KiOkPNJZBaO/SebkfILY/fkHhSXPouZqK/k='; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPushState {
+    Staging,
+    AwaitingConfirm,
+    Confirming,
+    Confirmed,
+    Expired,
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPush {
+    audit_id: i64,
+    target_url_key: String,
+    rollback_revision: String,
+    deadline: tokio::time::Instant,
+    state: PendingPushState,
+}
+
+fn normalize_target_url_key(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if let Some(host) = parsed.host_str() {
+            let port_part = parsed
+                .port_or_known_default()
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default();
+            let path = parsed.path().trim_end_matches('/');
+            return format!("{scheme}://{}{port_part}{path}", host.to_ascii_lowercase());
+        }
+    }
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
+}
+
+struct StagingGuard {
+    state: Arc<AppState>,
+    target_id: i64,
+    url_key: String,
+    disarmed: bool,
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Ok(mut map) = self.state.pending_pushes.lock()
+            && let Some(p) = map.get(&self.target_id)
+            && p.state == PendingPushState::Staging
+            && p.target_url_key == self.url_key
+        {
+            map.remove(&self.target_id);
+        }
+    }
+}
 
 struct AppState {
     db: Mutex<SnapshotDb>,
     active_id: Mutex<i64>,
     active: Mutex<FirewallSnapshot>,
     csrf_token: String,
+    auth: Arc<auth::AuthConfig>,
+    gitops_base_dir: PathBuf,
+    gitops_lock: tokio::sync::Mutex<()>,
     geoip_resolver: geoip::GeoIpResolver,
+    pending_pushes: Mutex<std::collections::HashMap<i64, PendingPush>>,
+    rollback_window_secs: u64,
+    #[cfg(test)]
+    key_dir_override: Option<PathBuf>,
+}
+
+impl AppState {
+    fn load_target_key_file(&self, key_file: &str) -> Result<(String, String), String> {
+        #[cfg(test)]
+        if let Some(ref dir) = self.key_dir_override {
+            return opnsense_client::load_key_file_in_dir(key_file, dir);
+        }
+        opnsense_client::load_key_file(key_file)
+    }
 }
 
 #[derive(Serialize)]
@@ -55,18 +148,71 @@ struct SnapshotBundle {
     audit: AuditReport,
     matrix: ZoneMatrix,
     graph: TopologyGraph,
+    assertions: Vec<PolicyAssertion>,
+    assertion_report: AssertionReport,
+    hosts: Vec<HostRecord>,
+    persisted_host_ips: Vec<String>,
+    rule_activity: Vec<RuleActivity>,
+    consolidations: Vec<ConsolidationCandidate>,
+    exposure: ExposureBoard,
+}
+
+#[derive(Serialize)]
+struct HostsBundle {
+    hosts: Vec<HostRecord>,
+    persisted_ips: Vec<String>,
+    counts_by_source: std::collections::BTreeMap<String, usize>,
+}
+
+#[derive(Deserialize)]
+struct ImportHostsQuery {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ImportHostsResp {
+    imported: usize,
+    format: &'static str,
+    mode: &'static str,
+    hosts: Vec<HostRecord>,
+    persisted_ips: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct AssertionsBundle {
+    schema: &'static str,
+    assertions: Vec<PolicyAssertion>,
+    report: AssertionReport,
+}
+
+#[derive(Deserialize)]
+struct RunAssertionsHttpReq {
+    #[serde(default)]
+    assertions: Option<Vec<PolicyAssertionInput>>,
+}
+
+#[derive(Deserialize)]
+struct ImportAssertionsQuery {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ImportAssertionsResp {
+    imported: usize,
+    mode: &'static str,
+    assertions: Vec<PolicyAssertion>,
+    report: AssertionReport,
 }
 
 #[derive(Deserialize)]
 struct ProfileQuery {
     profile: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct UploadXmlReq {
-    filename: Option<String>,
-    client_name: Option<String>,
-    xml: String,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +261,8 @@ struct GeoIpPushReq {
     countries: Vec<String>,
     dry_run: Option<bool>,
     push_mode: Option<String>,
+    #[serde(default)]
+    target_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +278,8 @@ struct GeoIpPushDiff {
 struct WhatIfReq {
     profile: Option<String>,
     rules: Vec<FilterRule>,
+    #[serde(default)]
+    extra_aliases: std::collections::HashMap<String, Alias>,
 }
 
 #[derive(Deserialize)]
@@ -146,20 +296,112 @@ struct ExportXmlResp {
 }
 
 #[derive(Serialize)]
-struct MatrixDelta {
-    src_zone: String,
-    dst_zone: String,
-    before: MatrixStatus,
-    after: MatrixStatus,
+pub(crate) struct MatrixDelta {
+    pub src_zone: String,
+    pub dst_zone: String,
+    pub before: MatrixStatus,
+    pub after: MatrixStatus,
 }
 
 #[derive(Serialize)]
-struct WhatIfResult {
-    score_before: u8,
-    score_after: u8,
-    matrix_deltas: Vec<MatrixDelta>,
-    findings_added: Vec<AuditFinding>,
-    findings_resolved: Vec<AuditFinding>,
+pub(crate) struct WhatIfResult {
+    pub score_before: u8,
+    pub score_after: u8,
+    pub matrix_deltas: Vec<MatrixDelta>,
+    pub findings_added: Vec<AuditFinding>,
+    pub findings_resolved: Vec<AuditFinding>,
+    pub assertions_before: AssertionReport,
+    pub assertions_after: AssertionReport,
+    pub assertion_regressions: Vec<AssertionTransition>,
+    pub assertion_fixes: Vec<AssertionTransition>,
+    pub exposure_delta: ExposureDelta,
+}
+
+#[derive(Deserialize)]
+struct PushPlanReq {
+    rules: Vec<FilterRule>,
+    #[serde(default)]
+    target_id: Option<i64>,
+    #[serde(default)]
+    record_audit: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct PushPlanResp {
+    plan: LivePushPlan,
+    target_configured: bool,
+    target_id: Option<i64>,
+    target_url: Option<String>,
+    target_label: Option<String>,
+    target_mismatch_warning: Option<String>,
+    rollback_window_secs: u64,
+    audit_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PushApplyReq {
+    rules: Vec<FilterRule>,
+    #[serde(default)]
+    target_id: Option<i64>,
+    #[serde(default)]
+    force_override: Option<bool>,
+    #[serde(default)]
+    allow_target_mismatch: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct PushApplyResp {
+    audit_id: i64,
+    target_id: i64,
+    target_url: String,
+    mode: String,
+    rollback_revision: Option<String>,
+    rollback_supported: bool,
+    savepoint_used: bool,
+    rollback_window_secs: u64,
+    expires_at: Option<String>,
+    completed_ops: Vec<opnsense_client::OpnsenseFilterOpOutcome>,
+    unsupported_legacy_count: usize,
+    override_used: bool,
+}
+
+#[derive(Deserialize)]
+struct PushConfirmReq {
+    target_id: i64,
+    rollback_revision: String,
+    #[serde(default)]
+    audit_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct PushConfirmResp {
+    audit_id: Option<i64>,
+    target_id: i64,
+    rollback_revision: String,
+    mode: String,
+    confirmed: bool,
+    probe: opnsense_client::OpnsenseProbeOutcome,
+    detail: String,
+}
+
+#[derive(Deserialize)]
+struct PushProbeReq {
+    target_id: i64,
+    #[serde(default)]
+    rollback_revision: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PushProbeResp {
+    target_id: i64,
+    reachable: bool,
+    latency_ms: u64,
+    status_code: Option<u16>,
+    detail: String,
+    remaining_secs: u64,
+    expired: bool,
+    state: String,
+    audit_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -195,12 +437,33 @@ fn generate_csrf_token() -> String {
     out
 }
 
+fn generate_assertion_id() -> String {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut buf).is_ok()
+    {
+        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        return format!("asrt-{hex}");
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    format!("asrt-{:016x}", h.finish())
+}
+
 fn check_csrf(st: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let got = headers
         .get("x-gateview-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if got != st.csrf_token {
+    if !auth::ct_eq_secret(st.auth.compare_key(), &st.csrf_token, got) {
         return Err((
             StatusCode::FORBIDDEN,
             "Missing or invalid X-Gateview-Token CSRF header".to_string(),
@@ -210,16 +473,30 @@ fn check_csrf(st: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Str
 }
 
 fn bundle_for(st: &AppState, id: i64, snap: FirewallSnapshot, profile: &ComplianceProfile) -> SnapshotBundle {
-    let (acceptances, has_raw_xml) = {
+    let (acceptances, has_raw_xml, assertions, db_hosts, history) = {
         let db = st.db.lock().unwrap();
         let acc = db.list_acceptances().unwrap_or_default();
-        let has_xml = db.get_raw_xml(id).ok().flatten().is_some();
-        (acc, has_xml)
+        let has_xml = snap.platform.supports_xml_patch()
+            && db.get_raw_xml(id).ok().flatten().is_some();
+        let asrts = db.list_assertions().unwrap_or_default();
+        let hosts = db.list_hosts().unwrap_or_default();
+        let hist = db.list_snapshots_for_host(&snap.hostname, 200).unwrap_or_default();
+        (acc, has_xml, asrts, hosts, hist)
     };
+    let persisted_host_ips: Vec<String> = db_hosts.iter().map(|h| h.ip.clone()).collect();
+    let host_dir = HostDirectory::merge(&snap.hosts, &db_hosts);
     let now_date = Utc::now().format("%Y-%m-%d").to_string();
     let audit = audit_snapshot_with_profile(&snap, profile, &acceptances, &now_date);
     let matrix = build_zone_matrix(&snap);
-    let graph = build_topology_graph(&snap, &matrix);
+    let rule_activity = compute_rule_activity(&snap, &history);
+    let activity_map: std::collections::HashMap<String, RuleActivity> = rule_activity
+        .iter()
+        .map(|a| (a.rule_id.clone(), a.clone()))
+        .collect();
+    let graph = build_topology_graph_with_activity(&snap, &matrix, Some(&activity_map));
+    let assertion_report = evaluate_assertions(&snap, &assertions);
+    let consolidations = find_consolidation_candidates(&snap);
+    let exposure = build_exposure_board(&snap, &host_dir);
     SnapshotBundle {
         snapshot_id: id,
         has_raw_xml,
@@ -227,6 +504,13 @@ fn bundle_for(st: &AppState, id: i64, snap: FirewallSnapshot, profile: &Complian
         audit,
         matrix,
         graph,
+        assertions,
+        assertion_report,
+        hosts: host_dir.records,
+        persisted_host_ips,
+        rule_activity,
+        consolidations,
+        exposure,
     }
 }
 
@@ -283,7 +567,7 @@ async fn send_webhook(cfg: &AlertSettings, title: &str, message: &str) -> Result
 async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<FleetTarget, String> {
     let now_iso = Utc::now().to_rfc3339();
     let now_date = Utc::now().format("%Y-%m-%d").to_string();
-    let (key, secret) = match opnsense_client::load_key_file(&target.key_file) {
+    let (key, secret) = match st.load_target_key_file(&target.key_file) {
         Ok(ks) => ks,
         Err(e) => {
             let _ = st.db.lock().unwrap().update_target_error(target.id, &now_iso, &e);
@@ -306,12 +590,26 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
         }
     };
 
-    let (new_id, drift_status, drift_summary, score, findings_len, has_high_finding, alert_cfg) = {
+    let (
+        new_id,
+        drift_status,
+        drift_summary,
+        score,
+        findings_len,
+        has_high_finding,
+        alert_cfg,
+        gitops_cfg,
+        acceptances,
+        assertions,
+        db_hosts,
+    ) = {
         let db = st.db.lock().unwrap();
         let prev_snap = target
             .last_snapshot_id
             .and_then(|pid| db.get(pid).ok().flatten());
         let acceptances = db.list_acceptances().unwrap_or_default();
+        let assertions = db.list_assertions().unwrap_or_default();
+        let db_hosts = db.list_hosts().unwrap_or_default();
         let audit = audit_snapshot_with_profile(&snap, &ComplianceProfile::Standard, &acceptances, &now_date);
         let new_id = db.insert(&snap, &target.client_name)?;
 
@@ -355,7 +653,20 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
             &d_summary,
         )?;
         let alert_cfg = db.get_alert_settings().unwrap_or_default();
-        (new_id, d_status, d_summary, audit.score, audit.findings.len(), high, alert_cfg)
+        let gitops_cfg = db.get_gitops_settings().unwrap_or_default();
+        (
+            new_id,
+            d_status,
+            d_summary,
+            audit.score,
+            audit.findings.len(),
+            high,
+            alert_cfg,
+            gitops_cfg,
+            acceptances,
+            assertions,
+            db_hosts,
+        )
     };
 
     if alert_cfg.enabled {
@@ -371,6 +682,19 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
         }
     }
 
+    if gitops_cfg.enabled && gitops_cfg.auto_commit_on_drift && drift_status == "drifted" {
+        let input = gitops::GitOpsSnapshotInput {
+            client_name: target.client_name.clone(),
+            snapshot: snap.clone(),
+            raw_xml: None,
+            acceptances,
+            assertions,
+            db_hosts,
+            reason: drift_summary.clone(),
+        };
+        let _ = run_gitops_backup_locked(st, gitops_cfg, input).await;
+    }
+
     st.db
         .lock()
         .unwrap()
@@ -378,10 +702,179 @@ async fn sync_single_target(st: &Arc<AppState>, target: &FleetTarget) -> Result<
         .ok_or_else(|| "Target disappeared after sync".to_string())
 }
 
-#[tokio::main]
-async fn main() {
+async fn run_gitops_backup_locked(
+    st: &Arc<AppState>,
+    cfg: GitOpsSettings,
+    input: gitops::GitOpsSnapshotInput,
+) -> Result<gitops::GitOpsRunResult, String> {
+    let _guard = st.gitops_lock.lock().await;
+    let base_dir = st.gitops_base_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        gitops::execute_gitops_backup(&base_dir, &cfg, &input)
+    })
+    .await
+    .map_err(|e| format!("Git-Ops worker failed: {e}"))?;
+
+    match res {
+        Ok(ok) => {
+            let _ = st.db.lock().unwrap().update_gitops_run_result(
+                ok.commit_sha.as_deref(),
+                ok.commit_at.as_deref(),
+                None,
+            );
+            Ok(ok)
+        }
+        Err(err) => {
+            let _ = st
+                .db
+                .lock()
+                .unwrap()
+                .update_gitops_run_result(None, None, Some(&err));
+            Err(err)
+        }
+    }
+}
+
+enum CliCommand {
+    ServeHttp,
+    RunMcp(mcp::McpOptions),
+    ShowHelp,
+}
+
+fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, String> {
+    let mut iter = args.into_iter().skip(1);
+    let mut mcp_mode = false;
+    let mut snapshot_xml: Option<PathBuf> = None;
+    let mut snapshot_config: Option<PathBuf> = None;
+    let mut db_path: Option<PathBuf> = None;
+
+    while let Some(arg) = iter.next() {
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliCommand::ShowHelp);
+        } else if arg == "--mcp" {
+            mcp_mode = true;
+        } else if arg == "--snapshot-xml" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "Missing path value after --snapshot-xml".to_string())?;
+            snapshot_xml = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--snapshot-xml=") {
+            if val.is_empty() {
+                return Err("Empty path value for --snapshot-xml=".to_string());
+            }
+            snapshot_xml = Some(PathBuf::from(val));
+        } else if arg == "--snapshot-config" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "Missing path value after --snapshot-config".to_string())?;
+            snapshot_config = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--snapshot-config=") {
+            if val.is_empty() {
+                return Err("Empty path value for --snapshot-config=".to_string());
+            }
+            snapshot_config = Some(PathBuf::from(val));
+        } else if arg == "--db" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "Missing path value after --db".to_string())?;
+            db_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--db=") {
+            if val.is_empty() {
+                return Err("Empty path value for --db=".to_string());
+            }
+            db_path = Some(PathBuf::from(val));
+        } else {
+            return Err(format!("Unknown argument: {arg}"));
+        }
+    }
+
+    if !mcp_mode && (snapshot_xml.is_some() || snapshot_config.is_some() || db_path.is_some()) {
+        return Err("--snapshot-config, --snapshot-xml, and --db require --mcp".to_string());
+    }
+    if snapshot_xml.is_some() && snapshot_config.is_some() {
+        return Err("Specify either --snapshot-config or --snapshot-xml, not both".to_string());
+    }
+
+    if mcp_mode {
+        Ok(CliCommand::RunMcp(mcp::McpOptions {
+            snapshot_xml,
+            snapshot_config,
+            db_path,
+        }))
+    } else {
+        Ok(CliCommand::ServeHttp)
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "Gateview {}\n\nUsage:\n  gateview [--mcp [--snapshot-config <path> | --snapshot-xml <path>] [--db <path>]]\n\nOptions:\n  --mcp                      Run read-only MCP JSON-RPC 2.0 server over stdio\n  --snapshot-config <path>   Evaluate any supported firewall config (OPNsense/pfSense XML, UniFi JSON, MikroTik .rsc, EdgeOS/VyOS config.boot, Proxmox .fw, nftables/UFW, Tailscale .hujson)\n  --snapshot-xml <path>      Alias for --snapshot-config (backward compatible)\n  --db <path>                Read-only SQLite database path override in --mcp mode\n  -h, --help                 Print this help message",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn main() {
+    let cmd = match parse_cli_args(std::env::args()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+
+    match cmd {
+        CliCommand::ShowHelp => {
+            print_usage();
+            return;
+        }
+        CliCommand::RunMcp(opts) => {
+            if let Err(e) = mcp::run_mcp_stdio(opts) {
+                eprintln!("gateview --mcp error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        CliCommand::ServeHttp => {}
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start Tokio runtime");
+    rt.block_on(serve_http());
+}
+
+async fn serve_http() {
+    let bind_addr = std::env::var("GATEVIEW_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:8787".to_string());
+
+    let auth_cfg = match auth::AuthConfig::from_process_env(&bind_addr) {
+        Ok(cfg) => Arc::new(cfg),
+        Err(e) => {
+            eprintln!("Gateview startup error: {e}");
+            std::process::exit(1);
+        }
+    };
+    if auth_cfg.weak_token_warning() {
+        eprintln!(
+            "Warning: GATEVIEW_AUTH_TOKEN is shorter than {} characters; use a 16+ character random token for production.",
+            auth::RECOMMENDED_MIN_TOKEN_LEN
+        );
+    }
+    if let Some(hdr) = auth_cfg.proxy_header() {
+        eprintln!(
+            "Auth guard enabled via trusted proxy header '{hdr}'. Ensure your reverse proxy strips any client-supplied '{hdr}' header."
+        );
+    }
+
     let db = SnapshotDb::open_default().expect("failed to open gateview SQLite database");
+    let _ = db.reconcile_stale_pending_pushes();
     let csrf_token = generate_csrf_token();
+    let gitops_base_dir = gitops::default_gitops_base_dir();
 
     let opnsense_url = std::env::var("GATEVIEW_OPNSENSE_URL").ok();
     let default_key = std::env::var("GATEVIEW_API_KEY_FILE").unwrap_or_else(|_| {
@@ -471,7 +964,14 @@ async fn main() {
         active_id: Mutex::new(initial_id),
         active: Mutex::new(initial_snap),
         csrf_token,
+        auth: Arc::clone(&auth_cfg),
+        gitops_base_dir,
+        gitops_lock: tokio::sync::Mutex::new(()),
         geoip_resolver,
+        pending_pushes: Mutex::new(std::collections::HashMap::new()),
+        rollback_window_secs: 60,
+        #[cfg(test)]
+        key_dir_override: None,
     });
 
     // Background scheduled polling task (checks every 60s)
@@ -498,11 +998,150 @@ async fn main() {
         }
     });
 
+    let app = build_app(state);
+
+    let url = format!("http://{bind_addr}");
+    let no_browser = std::env::var("GATEVIEW_NO_BROWSER").as_deref() == Ok("1");
+    let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if auth::is_loopback_bind(&bind_addr) && !no_browser {
+                println!("Gateview is already running at {url}; opening browser.");
+                open_browser(&url);
+                return;
+            }
+            eprintln!("Gateview failed to bind {bind_addr}: address already in use");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Gateview failed to bind listener {bind_addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Ok(local_addr) = listener.local_addr()
+        && !local_addr.ip().is_loopback()
+        && !auth_cfg.is_enabled()
+    {
+        drop(listener);
+        eprintln!(
+            "Gateview startup error: '{bind_addr}' resolved to non-loopback address {local_addr} without authentication; refusing to start."
+        );
+        std::process::exit(1);
+    }
+    println!("Gateview running at {url} (auth: {})", auth_cfg.auth_meta_value());
+    let open_url = url.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        open_browser(&open_url);
+    });
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("server failed");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+fn is_public_route(method: &Method, path: &str) -> bool {
+    match path {
+        "/api/health" | "/login" | "/theme.js" | "/app.css" => {
+            matches!(*method, Method::GET | Method::HEAD)
+        }
+        "/api/auth/login" => *method == Method::POST,
+        _ => false,
+    }
+}
+
+async fn auth_and_cache_middleware(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+
+    if st.auth.is_enabled() && !is_public_route(&method, &path) {
+        let now = auth::now_unix_secs();
+        if !st.auth.is_authenticated(req.headers(), now, peer_ip) {
+            if (path == "/" || path == "/index.html")
+                && matches!(method, Method::GET | Method::HEAD)
+                && st.auth.token_auth_enabled()
+            {
+                return (
+                    StatusCode::FOUND,
+                    [
+                        (header::LOCATION, "/login"),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::UNAUTHORIZED,
+                [
+                    (header::WWW_AUTHENTICATE, "Bearer realm=\"Gateview\""),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                Json(serde_json::json!({ "error": "Authentication required" })),
+            )
+                .into_response();
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    if path.starts_with("/api/") {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    }
+    resp
+}
+
+fn build_app(state: Arc<AppState>) -> Router {
     let upload_route = Router::new()
-        .route("/api/upload-xml", post(upload_xml))
+        .route("/api/upload-xml", post(upload_config))
+        .route("/api/upload-config", post(upload_config))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
 
-    let app = Router::new()
+    Router::new()
+        .route("/api/health", get(health_probe))
+        .route("/login", get(serve_login))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
         .route("/", get(serve_index))
         .route("/theme.js", get(serve_theme_js))
         .route("/app.css", get(serve_app_css))
@@ -515,7 +1154,22 @@ async fn main() {
         .route("/api/connect-opnsense", post(connect_opnsense))
         .route("/api/simulate", post(run_simulation))
         .route("/api/whatif", post(run_whatif))
+        .route("/api/whatif/push-plan", post(whatif_push_plan))
+        .route("/api/whatif/push-apply", post(whatif_push_apply))
+        .route("/api/whatif/push-confirm", post(whatif_push_confirm))
+        .route("/api/whatif/push-probe", post(whatif_push_probe))
+        .route("/api/push-audit", get(list_push_audit_http))
         .route("/api/xml/export", post(export_patched_xml))
+        .route("/api/assertions", get(list_assertions).post(create_assertion))
+        .route("/api/assertions/run", post(run_assertions_http))
+        .route("/api/assertions/import", post(import_assertions_http))
+        .route(
+            "/api/assertions/{id}",
+            put(update_assertion).delete(delete_assertion),
+        )
+        .route("/api/hosts", get(list_hosts_http))
+        .route("/api/hosts/import", post(import_hosts_http))
+        .route("/api/hosts/{ip}", delete(delete_host_http))
         .route("/api/live/traffic", get(get_live_traffic))
         .route("/api/geoip/traffic", get(get_live_traffic))
         .route("/api/geoip/blocklist", get(get_geoip_blocklist).put(put_geoip_blocklist))
@@ -532,30 +1186,16 @@ async fn main() {
         .route("/api/acceptances/{id}", delete(delete_acceptance))
         .route("/api/alerts/config", get(get_alerts_config).put(save_alerts_config))
         .route("/api/alerts/test", post(test_alert_webhook))
+        .route("/api/gitops/config", get(get_gitops_config).put(save_gitops_config))
+        .route("/api/gitops/run", post(run_gitops_http))
         .route("/api/export/markdown", get(export_markdown))
         .route("/api/export/report", get(export_html_report))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth_and_cache_middleware,
+        ))
         .layer(CompressionLayer::new())
-        .with_state(state);
-
-    let bind_addr =
-        std::env::var("GATEVIEW_BIND").unwrap_or_else(|_| "127.0.0.1:8787".to_string());
-    let url = format!("http://{bind_addr}");
-    let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
-        Ok(l) => l,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            println!("Gateview is already running at {url}; opening browser.");
-            open_browser(&url);
-            return;
-        }
-        Err(e) => panic!("failed to bind local listener {bind_addr}: {e}"),
-    };
-    println!("Gateview running at {url}");
-    let open_url = url.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        open_browser(&open_url);
-    });
-    axum::serve(listener, app).await.expect("server failed");
+        .with_state(state)
 }
 
 fn open_browser(url: &str) {
@@ -594,6 +1234,7 @@ fn serve_static_asset(
     content_type: &'static str,
     body: &'static str,
     etag: &'static str,
+    cache_control: &'static str,
 ) -> Response {
     let not_modified = headers
         .get(header::IF_NONE_MATCH)
@@ -605,7 +1246,7 @@ fn serve_static_asset(
             StatusCode::NOT_MODIFIED,
             [
                 (header::ETAG, etag),
-                (header::CACHE_CONTROL, "public, no-cache"),
+                (header::CACHE_CONTROL, cache_control),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
         )
@@ -617,7 +1258,7 @@ fn serve_static_asset(
         [
             (header::CONTENT_TYPE, content_type),
             (header::ETAG, etag),
-            (header::CACHE_CONTROL, "public, no-cache"),
+            (header::CACHE_CONTROL, cache_control),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         body,
@@ -625,12 +1266,238 @@ fn serve_static_asset(
         .into_response()
 }
 
+async fn health_probe() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(serde_json::json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION")
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    #[serde(default)]
+    error: Option<String>,
+}
+
+async fn serve_login(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Query(q): Query<LoginQuery>,
+) -> Response {
+    let peer_ip = ext
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    if !st.auth.is_enabled() || st.auth.is_authenticated(&headers, auth::now_unix_secs(), peer_ip) {
+        return (
+            StatusCode::FOUND,
+            [
+                (header::LOCATION, "/"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+        )
+            .into_response();
+    }
+    let err_code = if !st.auth.token_auth_enabled() {
+        Some("disabled")
+    } else {
+        q.error.as_deref()
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_SECURITY_POLICY, CSP_HEADER),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Html(auth::render_login_html(err_code)),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginPayload {
+    token: String,
+}
+
+fn percent_decode_form_component(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_form_token(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    for pair in text.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && percent_decode_form_component(k).as_deref() == Some("token")
+        {
+            return percent_decode_form_component(v);
+        }
+    }
+    None
+}
+
+async fn auth_login(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    let peer_ip = ext
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let is_json = ct.to_ascii_lowercase().contains("application/json");
+
+    if !st.auth.token_auth_enabled() {
+        if is_json {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Token authentication is not configured"})),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, "/login?error=disabled")],
+        )
+            .into_response();
+    }
+
+    let provided = if is_json {
+        serde_json::from_slice::<LoginPayload>(&body)
+            .ok()
+            .map(|p| p.token)
+    } else {
+        decode_form_token(&body)
+    };
+    let Some(provided) = provided else {
+        if is_json {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Malformed login payload"})),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, "/login?error=invalid")],
+        )
+            .into_response();
+    };
+
+    if !st.auth.verify_token(provided.trim()) {
+        if is_json {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": "Invalid access token"})),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, "/login?error=invalid")],
+        )
+            .into_response();
+    }
+
+    let is_secure = st.auth.is_request_secure(&headers, peer_ip);
+    let cookie = match st.auth.mint_session_cookie(auth::now_unix_secs(), is_secure) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e})),
+            )
+                .into_response();
+        }
+    };
+
+    let Ok(cookie_hdr) = HeaderValue::from_str(&cookie) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if is_json {
+        let mut resp = (
+            StatusCode::OK,
+            Json(serde_json::json!({"authenticated": true})),
+        )
+            .into_response();
+        resp.headers_mut().insert(header::SET_COOKIE, cookie_hdr);
+        resp
+    } else {
+        let mut resp = (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, "/")],
+        )
+            .into_response();
+        resp.headers_mut().insert(header::SET_COOKIE, cookie_hdr);
+        resp
+    }
+}
+
+async fn auth_logout(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Result<Response, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let peer_ip = ext
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let is_secure = st.auth.is_request_secure(&headers, peer_ip);
+    let clear = st.auth.clear_session_cookie(is_secure);
+    let cookie_hdr = HeaderValue::from_str(&clear)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut resp = (
+        StatusCode::OK,
+        Json(serde_json::json!({"authenticated": false})),
+    )
+        .into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, cookie_hdr);
+    Ok(resp)
+}
+
 async fn serve_index(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let injected = INDEX_HTML.replace(
         "<meta charset=\"UTF-8\" />",
         &format!(
-            "<meta charset=\"UTF-8\" />\n<meta name=\"gateview-csrf\" content=\"{}\" />",
-            st.csrf_token
+            "<meta charset=\"UTF-8\" />\n<meta name=\"gateview-csrf\" content=\"{}\" />\n<meta name=\"gateview-auth\" content=\"{}\" />",
+            st.csrf_token,
+            st.auth.auth_meta_value()
         ),
     );
     (
@@ -650,6 +1517,7 @@ async fn serve_theme_js(headers: HeaderMap) -> Response {
         "application/javascript; charset=utf-8",
         THEME_JS,
         ETAG.get_or_init(|| fnv1a_etag(THEME_JS.as_bytes())),
+        "public, no-cache",
     )
 }
 
@@ -660,6 +1528,7 @@ async fn serve_app_css(headers: HeaderMap) -> Response {
         "text/css; charset=utf-8",
         APP_CSS,
         ETAG.get_or_init(|| fnv1a_etag(APP_CSS.as_bytes())),
+        "public, no-cache",
     )
 }
 
@@ -670,6 +1539,7 @@ async fn serve_app_js(headers: HeaderMap) -> Response {
         "application/javascript; charset=utf-8",
         APP_JS,
         ETAG.get_or_init(|| fnv1a_etag(APP_JS.as_bytes())),
+        "private, no-cache",
     )
 }
 
@@ -680,6 +1550,7 @@ async fn serve_topology_js(headers: HeaderMap) -> Response {
         "application/javascript; charset=utf-8",
         TOPOLOGY_JS,
         ETAG.get_or_init(|| fnv1a_etag(TOPOLOGY_JS.as_bytes())),
+        "private, no-cache",
     )
 }
 
@@ -690,6 +1561,7 @@ async fn serve_world_110m_js(headers: HeaderMap) -> Response {
         "application/javascript; charset=utf-8",
         WORLD_110M_JS,
         ETAG.get_or_init(|| fnv1a_etag(WORLD_110M_JS.as_bytes())),
+        "private, no-cache",
     )
 }
 
@@ -700,6 +1572,7 @@ async fn serve_geoip_js(headers: HeaderMap) -> Response {
         "application/javascript; charset=utf-8",
         GEOIP_JS,
         ETAG.get_or_init(|| fnv1a_etag(GEOIP_JS.as_bytes())),
+        "private, no-cache",
     )
 }
 
@@ -713,7 +1586,7 @@ async fn get_snapshot(
     Json(bundle_for(&st, id, snap, &profile))
 }
 
-async fn upload_xml(
+async fn upload_config(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(q): Query<ProfileQuery>,
@@ -726,37 +1599,78 @@ async fn upload_xml(
         .unwrap_or("")
         .to_lowercase();
 
-    let (xml, filename, client_name) = if ct.contains("application/json") {
-        let req: UploadXmlReq = serde_json::from_slice(&body)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")))?;
-        (
-            req.xml,
-            req.filename.unwrap_or_else(|| "uploaded-config.xml".into()),
-            req.client_name.unwrap_or_default(),
-        )
+    let hdr_filename = headers
+        .get("x-gateview-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("uploaded-config")
+        .to_string();
+    let hdr_client = headers
+        .get("x-gateview-client")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let (raw_config, filename, client_name) = if ct.contains("application/json") {
+        // Support wrapper DTOs (`{"config": ...}`, `{"xml": ...}`, `{"content": ...}`) AND raw
+        // firewall JSON payloads (e.g. UniFi ZBF JSON posted directly with application/json).
+        let text = String::from_utf8(body.to_vec())
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Config must be valid UTF-8".to_string()))?;
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(obj) = val.as_object()
+            && let Some(payload) = obj
+                .get("config")
+                .or_else(|| obj.get("xml"))
+                .or_else(|| obj.get("content"))
+                .and_then(|v| v.as_str())
+        {
+            let fname = obj
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or(hdr_filename);
+            let client = obj
+                .get("client_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or(hdr_client);
+            (payload.to_string(), fname, client)
+        } else {
+            (text, hdr_filename, hdr_client)
+        }
     } else {
-        let xml_str = String::from_utf8(body.to_vec())
-            .map_err(|_| (StatusCode::BAD_REQUEST, "XML must be UTF-8".to_string()))?;
-        let fname = headers
-            .get("x-gateview-filename")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("uploaded-config.xml")
-            .to_string();
-        let client = headers
-            .get("x-gateview-client")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        (xml_str, fname, client)
+        let text = String::from_utf8(body.to_vec())
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Config must be valid UTF-8".to_string()))?;
+        (text, hdr_filename, hdr_client)
     };
 
-    let snap = parse_config_xml(&xml, &format!("xml:{filename}"), &Utc::now().to_rfc3339())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let safe_filename = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("uploaded-config");
+    let snap = parse_firewall_config(
+        &raw_config,
+        safe_filename,
+        &client_name,
+        &Utc::now().to_rfc3339(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    // Only store raw_xml for genuine OPNsense/pfSense XML snapshots so non-XML platforms never
+    // expose XML patch/export buttons.
+    let raw_xml_opt = if snap.platform.supports_xml_patch() {
+        Some(raw_config.as_str())
+    } else {
+        None
+    };
+
     let id = st
         .db
         .lock()
         .unwrap()
-        .insert_with_xml(&snap, &client_name, Some(&xml))
+        .insert_with_xml(&snap, &client_name, raw_xml_opt)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     *st.active_id.lock().unwrap() = id;
     *st.active.lock().unwrap() = snap.clone();
@@ -990,6 +1904,291 @@ async fn sync_all_targets(
     Ok(Json(refreshed))
 }
 
+// ---- Policy Assertions Routes ----
+async fn list_assertions(
+    State(st): State<Arc<AppState>>,
+) -> Result<Json<AssertionsBundle>, (StatusCode, String)> {
+    let assertions = st
+        .db
+        .lock()
+        .unwrap()
+        .list_assertions()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let snap = st.active.lock().unwrap().clone();
+    let report = evaluate_assertions(&snap, &assertions);
+    Ok(Json(AssertionsBundle {
+        schema: ASSERTIONS_SCHEMA_V1,
+        assertions,
+        report,
+    }))
+}
+
+async fn create_assertion(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<PolicyAssertionInput>,
+) -> Result<(StatusCode, Json<PolicyAssertion>), (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let fallback_id = generate_assertion_id();
+    let validated = validate_assertion_input(input, Some(&fallback_id))
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let db = st.db.lock().unwrap();
+    if db
+        .get_assertion(&validated.id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .is_some()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("Assertion '{}' already exists", validated.id),
+        ));
+    }
+    let created = db
+        .insert_assertion(&validated)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_assertion(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut input): Json<PolicyAssertionInput>,
+) -> Result<Json<PolicyAssertion>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    input.id = Some(id.clone());
+    let validated =
+        validate_assertion_input(input, Some(&id)).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let updated = st
+        .db
+        .lock()
+        .unwrap()
+        .update_assertion(&id, &validated)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Assertion '{id}' not found")))?;
+    Ok(Json(updated))
+}
+
+async fn delete_assertion(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let deleted = st
+        .db
+        .lock()
+        .unwrap()
+        .delete_assertion(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, format!("Assertion '{id}' not found")))
+    }
+}
+
+async fn run_assertions_http(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<AssertionReport>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let list = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        st.db
+            .lock()
+            .unwrap()
+            .list_assertions()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+    } else {
+        let req: RunAssertionsHttpReq = serde_json::from_slice(&body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")))?;
+        if let Some(inputs) = req.assertions {
+            if inputs.len() > pf_core::assertions::MAX_ASSERTIONS_BATCH {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Assertion batch exceeds maximum of {} items",
+                        pf_core::assertions::MAX_ASSERTIONS_BATCH
+                    ),
+                ));
+            }
+            let mut out = Vec::with_capacity(inputs.len());
+            for (idx, item) in inputs.into_iter().enumerate() {
+                let fb = format!("adhoc-{}", idx + 1);
+                let v = validate_assertion_input(item, Some(&fb))
+                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Assertion #{}: {e}", idx + 1)))?;
+                out.push(v);
+            }
+            out
+        } else {
+            st.db
+                .lock()
+                .unwrap()
+                .list_assertions()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        }
+    };
+    let snap = st.active.lock().unwrap().clone();
+    Ok(Json(evaluate_assertions(&snap, &list)))
+}
+
+async fn import_assertions_http(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ImportAssertionsQuery>,
+    body: Bytes,
+) -> Result<Json<ImportAssertionsResp>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let raw_str = std::str::from_utf8(&body)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Import payload must be valid UTF-8".to_string()))?;
+    let val: serde_json::Value = serde_json::from_str(raw_str)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Malformed JSON: {e}")))?;
+
+    let mut replace = q.replace.unwrap_or(false)
+        || q.mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("replace"));
+
+    let suite_json = if let Some(obj) = val.as_object()
+        && obj.contains_key("suite")
+    {
+        if let Some(m) = obj.get("mode").and_then(|v| v.as_str()) {
+            match m.trim().to_ascii_lowercase().as_str() {
+                "replace" => replace = true,
+                "merge" => replace = false,
+                other => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid import mode '{other}': must be 'merge' or 'replace'"),
+                    ));
+                }
+            }
+        }
+        if let Some(s) = obj.get("suite").and_then(|v| v.as_str()) {
+            s.to_string()
+        } else if let Some(suite_val) = obj.get("suite") {
+            serde_json::to_string(suite_val)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid suite JSON: {e}")))?
+        } else {
+            return Err((StatusCode::BAD_REQUEST, "Missing suite payload".to_string()));
+        }
+    } else {
+        raw_str.to_string()
+    };
+
+    let validated = import_assertions_json_with_ids(&suite_json, |_| generate_assertion_id())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let (imported, assertions) = {
+        let mut db = st.db.lock().unwrap();
+        let count = db
+            .import_assertions(&validated, replace)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let all = db
+            .list_assertions()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        (count, all)
+    };
+    let snap = st.active.lock().unwrap().clone();
+    let report = evaluate_assertions(&snap, &assertions);
+
+    Ok(Json(ImportAssertionsResp {
+        imported,
+        mode: if replace { "replace" } else { "merge" },
+        assertions,
+        report,
+    }))
+}
+
+// ---- Host Directory Routes ----
+async fn list_hosts_http(
+    State(st): State<Arc<AppState>>,
+) -> Result<Json<HostsBundle>, (StatusCode, String)> {
+    let db_hosts = st
+        .db
+        .lock()
+        .unwrap()
+        .list_hosts()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let snap_hosts = st.active.lock().unwrap().hosts.clone();
+    let persisted_ips: Vec<String> = db_hosts.iter().map(|h| h.ip.clone()).collect();
+    let merged = HostDirectory::merge(&snap_hosts, &db_hosts);
+    let mut counts_by_source = std::collections::BTreeMap::new();
+    for h in &merged.records {
+        *counts_by_source
+            .entry(h.source.as_str().to_string())
+            .or_insert(0usize) += 1;
+    }
+    Ok(Json(HostsBundle {
+        hosts: merged.records,
+        persisted_ips,
+        counts_by_source,
+    }))
+}
+
+async fn import_hosts_http(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ImportHostsQuery>,
+    body: Bytes,
+) -> Result<Json<ImportHostsResp>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let raw_str = std::str::from_utf8(&body)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Host import payload must be valid UTF-8".to_string()))?;
+    let parsed = parse_hosts_import_json(raw_str).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let replace = if let Some(ref m) = q.mode {
+        m.eq_ignore_ascii_case("replace")
+    } else if let Some(r) = q.replace {
+        r
+    } else {
+        parsed.replace
+    };
+
+    let (imported, db_hosts) = {
+        let mut db = st.db.lock().unwrap();
+        let cnt = db
+            .upsert_hosts(&parsed.records, replace)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let all = db
+            .list_hosts()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        (cnt, all)
+    };
+    let snap_hosts = st.active.lock().unwrap().hosts.clone();
+    let persisted_ips: Vec<String> = db_hosts.iter().map(|h| h.ip.clone()).collect();
+    let merged = HostDirectory::merge(&snap_hosts, &db_hosts);
+    Ok(Json(ImportHostsResp {
+        imported,
+        format: parsed.format,
+        mode: if replace { "replace" } else { "merge" },
+        hosts: merged.records,
+        persisted_ips,
+    }))
+}
+
+async fn delete_host_http(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(ip): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let deleted = st
+        .db
+        .lock()
+        .unwrap()
+        .delete_host(&ip)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            format!("Persisted host entry for '{ip}' not found"),
+        ))
+    }
+}
+
 // ---- Risk Acceptance Routes ----
 async fn list_acceptances(
     State(st): State<Arc<AppState>>,
@@ -1011,6 +2210,21 @@ async fn create_acceptance(
     check_csrf(&st, &headers)?;
     if req.reason.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Reason is required".into()));
+    }
+    if let Some(exp) = req.expires_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes = exp.as_bytes();
+        let valid_ymd = bytes.len() == 10
+            && bytes[0..4].iter().all(u8::is_ascii_digit)
+            && bytes[4] == b'-'
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[7] == b'-'
+            && bytes[8..10].iter().all(u8::is_ascii_digit);
+        if !valid_ymd {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "expires_at must be an ASCII YYYY-MM-DD date".into(),
+            ));
+        }
     }
     let now_iso = Utc::now().to_rfc3339();
     let host = req.hostname.unwrap_or_else(|| st.active.lock().unwrap().hostname.clone());
@@ -1106,6 +2320,136 @@ async fn test_alert_webhook(
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(serde_json::json!({"status": "sent"})))
+}
+
+// ---- Git-Ops Drift Backup Routes ----
+#[derive(Deserialize)]
+struct SaveGitOpsConfigReq {
+    enabled: bool,
+    #[serde(default)]
+    repo_subdir: String,
+    author_name: String,
+    author_email: String,
+    branch: String,
+    auto_commit_on_drift: bool,
+    auto_push: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct RunGitOpsReq {
+    #[serde(default)]
+    snapshot_id: Option<i64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn get_gitops_config(
+    State(st): State<Arc<AppState>>,
+) -> Result<Json<GitOpsSettings>, (StatusCode, String)> {
+    let cfg = st
+        .db
+        .lock()
+        .unwrap()
+        .get_gitops_settings()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(cfg))
+}
+
+async fn save_gitops_config(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SaveGitOpsConfigReq>,
+) -> Result<Json<GitOpsSettings>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let candidate = GitOpsSettings {
+        enabled: req.enabled,
+        repo_subdir: req.repo_subdir,
+        author_name: req.author_name,
+        author_email: req.author_email,
+        branch: req.branch,
+        auto_commit_on_drift: req.auto_commit_on_drift,
+        auto_push: req.auto_push,
+        last_commit_sha: None,
+        last_commit_at: None,
+        last_error: None,
+    };
+    let validated = gitops::validate_gitops_settings(&candidate, &st.gitops_base_dir)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let saved = st
+        .db
+        .lock()
+        .unwrap()
+        .save_gitops_settings(&validated)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(saved))
+}
+
+async fn run_gitops_http(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let req: RunGitOpsReq = if body.is_empty() {
+        RunGitOpsReq::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")))?
+    };
+
+    let (cfg, input) = {
+        let db = st.db.lock().unwrap();
+        let cfg = db
+            .get_gitops_settings()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let snap_id = req.snapshot_id.unwrap_or_else(|| *st.active_id.lock().unwrap());
+        let snap = if req.snapshot_id.is_some() {
+            db.get(snap_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+                .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Snapshot {snap_id} not found")))?
+        } else {
+            st.active.lock().unwrap().clone()
+        };
+        let client_name = db
+            .list()
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|r| r.id == snap_id).map(|r| r.client_name))
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let raw_xml = db.get_raw_xml(snap_id).ok().flatten();
+        let acceptances = db.list_acceptances().unwrap_or_default();
+        let assertions = db.list_assertions().unwrap_or_default();
+        let db_hosts = db.list_hosts().unwrap_or_default();
+        let reason = req
+            .reason
+            .unwrap_or_else(|| "manual backup trigger".to_string());
+        (
+            cfg,
+            gitops::GitOpsSnapshotInput {
+                client_name,
+                snapshot: snap,
+                raw_xml,
+                acceptances,
+                assertions,
+                db_hosts,
+                reason,
+            },
+        )
+    };
+
+    let result = run_gitops_backup_locked(&st, cfg, input)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let updated_cfg = st
+        .db
+        .lock()
+        .unwrap()
+        .get_gitops_settings()
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "result": result,
+        "config": updated_cfg
+    })))
 }
 
 async fn export_markdown(
@@ -1299,15 +2643,44 @@ async fn export_html_report(
     )
 }
 
-fn compute_whatif(
+pub(crate) fn compute_whatif(
     base: &FirewallSnapshot,
     modified_rules: Vec<FilterRule>,
+    extra_aliases: &std::collections::HashMap<String, Alias>,
     profile: &ComplianceProfile,
     acceptances: &[RiskAcceptance],
+    assertions: &[PolicyAssertion],
+    now_date: &str,
+) -> WhatIfResult {
+    let host_dir = HostDirectory::from_records(base.hosts.clone());
+    compute_whatif_with_hosts(
+        base,
+        modified_rules,
+        extra_aliases,
+        profile,
+        acceptances,
+        assertions,
+        &host_dir,
+        now_date,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_whatif_with_hosts(
+    base: &FirewallSnapshot,
+    modified_rules: Vec<FilterRule>,
+    extra_aliases: &std::collections::HashMap<String, Alias>,
+    profile: &ComplianceProfile,
+    acceptances: &[RiskAcceptance],
+    assertions: &[PolicyAssertion],
+    hosts: &HostDirectory,
     now_date: &str,
 ) -> WhatIfResult {
     let mut after_snap = base.clone();
     after_snap.rules = modified_rules;
+    for (name, alias) in extra_aliases {
+        after_snap.aliases.insert(name.clone(), alias.clone());
+    }
 
     let audit_before = audit_snapshot_with_profile(base, profile, acceptances, now_date);
     let audit_after = audit_snapshot_with_profile(&after_snap, profile, acceptances, now_date);
@@ -1321,15 +2694,14 @@ fn compute_whatif(
             .cells
             .iter()
             .find(|x| x.src_zone == ca.src_zone && x.dst_zone == ca.dst_zone)
+            && cb.status != ca.status
         {
-            if cb.status != ca.status {
-                matrix_deltas.push(MatrixDelta {
-                    src_zone: ca.src_zone.clone(),
-                    dst_zone: ca.dst_zone.clone(),
-                    before: cb.status.clone(),
-                    after: ca.status.clone(),
-                });
-            }
+            matrix_deltas.push(MatrixDelta {
+                src_zone: ca.src_zone.clone(),
+                dst_zone: ca.dst_zone.clone(),
+                before: cb.status.clone(),
+                after: ca.status.clone(),
+            });
         }
     }
 
@@ -1348,12 +2720,25 @@ fn compute_whatif(
         .filter(|f| !after_keys.contains(&key(f)))
         .collect();
 
+    let assertions_before = evaluate_assertions(base, assertions);
+    let assertions_after = evaluate_assertions(&after_snap, assertions);
+    let delta = diff_assertion_reports(&assertions_before, &assertions_after);
+
+    let exp_before = build_exposure_board(base, hosts);
+    let exp_after = build_exposure_board(&after_snap, hosts);
+    let exposure_delta = compute_exposure_delta(&exp_before, &exp_after);
+
     WhatIfResult {
         score_before: audit_before.score,
         score_after: audit_after.score,
         matrix_deltas,
         findings_added,
         findings_resolved,
+        assertions_before,
+        assertions_after,
+        assertion_regressions: delta.regressions,
+        assertion_fixes: delta.fixes,
+        exposure_delta,
     }
 }
 
@@ -1364,10 +2749,848 @@ async fn run_whatif(
 ) -> Result<Json<WhatIfResult>, (StatusCode, String)> {
     check_csrf(&st, &headers)?;
     let base = st.active.lock().unwrap().clone();
-    let acceptances = st.db.lock().unwrap().list_acceptances().unwrap_or_default();
+    let (acceptances, assertions, db_hosts) = {
+        let db = st.db.lock().unwrap();
+        (
+            db.list_acceptances().unwrap_or_default(),
+            db.list_assertions().unwrap_or_default(),
+            db.list_hosts().unwrap_or_default(),
+        )
+    };
+    let host_dir = HostDirectory::merge(&base.hosts, &db_hosts);
     let profile = ComplianceProfile::from_str_opt(req.profile.as_deref());
     let now_date = Utc::now().format("%Y-%m-%d").to_string();
-    Ok(Json(compute_whatif(&base, req.rules, &profile, &acceptances, &now_date)))
+    Ok(Json(compute_whatif_with_hosts(
+        &base,
+        req.rules,
+        &req.extra_aliases,
+        &profile,
+        &acceptances,
+        &assertions,
+        &host_dir,
+        &now_date,
+    )))
+}
+
+fn normalize_url_host(url: &str) -> String {
+    url.trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn resolve_push_target(
+    db: &SnapshotDb,
+    target_id: Option<i64>,
+) -> Result<Option<FleetTarget>, (StatusCode, String)> {
+    if let Some(tid) = target_id {
+        let t = db
+            .get_target(tid)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Fleet target #{tid} not found")))?;
+        Ok(Some(t))
+    } else {
+        let all = db
+            .list_targets()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(all.into_iter().next())
+    }
+}
+
+fn check_target_mismatch(base: &FirewallSnapshot, target: &FleetTarget) -> Option<String> {
+    if let Some(api_host) = base.source.strip_prefix("opnsense-api:") {
+        let snap_h = normalize_url_host(api_host);
+        let tgt_h = normalize_url_host(&target.url);
+        if !snap_h.is_empty() && !tgt_h.is_empty() && snap_h != tgt_h {
+            return Some(format!(
+                "Active snapshot was synced from '{snap_h}', but selected push target is '{tgt_h}' ({}).",
+                target.client_name
+            ));
+        }
+        None
+    } else {
+        Some(format!(
+            "Active snapshot originated from offline source '{}' rather than a live OPNsense API sync of '{}' ({}). Sync from the target first or confirm target override before pushing.",
+            base.source, target.url, target.client_name
+        ))
+    }
+}
+
+fn ops_summary_json(plan: &LivePushPlan) -> String {
+    let mut add = 0usize;
+    let mut update = 0usize;
+    let mut toggle = 0usize;
+    let mut delete = 0usize;
+    let mut summaries: Vec<&str> = Vec::new();
+    for op in &plan.operations {
+        match op {
+            PushOperation::AddRule { summary, .. } => {
+                add += 1;
+                summaries.push(summary);
+            }
+            PushOperation::UpdateRule { summary, .. } => {
+                update += 1;
+                summaries.push(summary);
+            }
+            PushOperation::ToggleRule { summary, .. } => {
+                toggle += 1;
+                summaries.push(summary);
+            }
+            PushOperation::DeleteRule { summary, .. } => {
+                delete += 1;
+                summaries.push(summary);
+            }
+        }
+    }
+    serde_json::json!({
+        "add": add,
+        "update": update,
+        "toggle": toggle,
+        "delete": delete,
+        "unsupported_legacy": plan.unsupported_legacy_rules.len(),
+        "summaries": summaries,
+    })
+    .to_string()
+}
+
+fn format_assertion_summary(plan: &LivePushPlan) -> String {
+    let after = &plan.assertions_after;
+    let regs = plan.safety_gate.assertion_regressions.len();
+    if after.total == 0 {
+        "0 assertions".to_string()
+    } else if regs > 0 {
+        format!(
+            "{}/{} PASS ({} regression{})",
+            after.passed,
+            after.total,
+            regs,
+            if regs == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("{}/{} PASS", after.passed, after.total)
+    }
+}
+
+async fn whatif_push_plan(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushPlanReq>,
+) -> Result<Json<PushPlanResp>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let base_id = *st.active_id.lock().unwrap();
+    let base = st.active.lock().unwrap().clone();
+    if !base.platform.supports_live_push() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Live push is not supported for {} snapshots (read-only); OPNsense MVC live push only targets OPNsense.",
+                base.platform.display_name()
+            ),
+        ));
+    }
+    let (assertions, db_hosts, target_opt) = {
+        let db = st.db.lock().unwrap();
+        let asrts = db.list_assertions().unwrap_or_default();
+        let hosts = db.list_hosts().unwrap_or_default();
+        let tgt = resolve_push_target(&db, req.target_id)?;
+        (asrts, hosts, tgt)
+    };
+    let host_dir = HostDirectory::merge(&base.hosts, &db_hosts);
+    let plan = build_live_push_plan_with_hosts(&base, &req.rules, &assertions, &host_dir);
+    let target_mismatch_warning = target_opt
+        .as_ref()
+        .and_then(|t| check_target_mismatch(&base, t));
+
+    let audit_id = if req.record_audit.unwrap_or(false) {
+        let tgt_url = target_opt
+            .as_ref()
+            .map(|t| t.url.clone())
+            .unwrap_or_else(|| format!("dry-run:{}", base.hostname));
+        let ops_json = ops_summary_json(&plan);
+        let asrt_sum = format_assertion_summary(&plan);
+        let detail = if plan.safety_gate.blocked_by_safety_gate {
+            format!(
+                "Dry-run blocked by safety gate: {}",
+                plan.safety_gate.block_reasons.join("; ")
+            )
+        } else {
+            format!("Dry-run plan generated ({} ops)", plan.operations.len())
+        };
+        st.db
+            .lock()
+            .unwrap()
+            .insert_push_audit(
+                target_opt.as_ref().map(|t| t.id),
+                &tgt_url,
+                "dry_run",
+                &ops_json,
+                &asrt_sum,
+                None,
+                None,
+                Some(base_id),
+                &detail,
+            )
+            .ok()
+    } else {
+        None
+    };
+
+    Ok(Json(PushPlanResp {
+        plan,
+        target_configured: target_opt.is_some(),
+        target_id: target_opt.as_ref().map(|t| t.id),
+        target_url: target_opt.as_ref().map(|t| t.url.clone()),
+        target_label: target_opt.as_ref().map(|t| {
+            if t.site_name.is_empty() {
+                t.client_name.clone()
+            } else {
+                format!("{} ({})", t.client_name, t.site_name)
+            }
+        }),
+        target_mismatch_warning,
+        rollback_window_secs: st.rollback_window_secs,
+        audit_id,
+    }))
+}
+
+async fn whatif_push_apply(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushApplyReq>,
+) -> Result<Json<PushApplyResp>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let base_id = *st.active_id.lock().unwrap();
+    let base = st.active.lock().unwrap().clone();
+    if !base.platform.supports_live_push() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Live push is not supported for {} snapshots (read-only); OPNsense MVC live push only targets OPNsense.",
+                base.platform.display_name()
+            ),
+        ));
+    }
+    let (assertions, db_hosts, target) = {
+        let db = st.db.lock().unwrap();
+        let asrts = db.list_assertions().unwrap_or_default();
+        let hosts = db.list_hosts().unwrap_or_default();
+        let tgt = resolve_push_target(&db, req.target_id)?.ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "No OPNsense fleet target configured. Add an OPNsense target in Fleet & Snaps before pushing live."
+                    .to_string(),
+            )
+        })?;
+        (asrts, hosts, tgt)
+    };
+
+    if let Some(mismatch) = check_target_mismatch(&base, &target)
+        && !req.allow_target_mismatch.unwrap_or(false)
+    {
+        return Err((StatusCode::CONFLICT, mismatch));
+    }
+
+    let host_dir = HostDirectory::merge(&base.hosts, &db_hosts);
+    let plan = build_live_push_plan_with_hosts(&base, &req.rules, &assertions, &host_dir);
+
+    if plan.operations.is_empty() {
+        let msg = if !plan.unsupported_legacy_rules.is_empty() {
+            if base.platform.supports_xml_patch() {
+                format!(
+                    "No pushable OPNsense MVC operations: {} edited rule(s) are legacy/non-UUID XML rules. Sync live from OPNsense API or use Export Patched XML.",
+                    plan.unsupported_legacy_rules.len()
+                )
+            } else {
+                format!(
+                    "No pushable OPNsense MVC operations: {} snapshots are read-only for live push.",
+                    base.platform.display_name()
+                )
+            }
+        } else {
+            "No firewall rule changes to push.".to_string()
+        };
+        return Err((StatusCode::BAD_REQUEST, msg));
+    }
+
+    let force_override = req.force_override.unwrap_or(false);
+    if plan.safety_gate.blocked_by_safety_gate && !force_override {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "Blocked by Pre-Flight Safety Gate: {}. Acknowledge risk and pass force_override=true to override.",
+                plan.safety_gate.block_reasons.join("; ")
+            ),
+        ));
+    }
+
+    // Atomically reserve target (by id AND normalized firewall URL) as Staging BEFORE any
+    // remote call so concurrent pushes cannot interleave mutations/savepoints.
+    let target_url_key = normalize_target_url_key(&target.url);
+    {
+        let mut guard = st.pending_pushes.lock().unwrap();
+        let now_inst = tokio::time::Instant::now();
+        for (&existing_tid, existing) in guard.iter() {
+            if existing_tid != target.id && existing.target_url_key != target_url_key {
+                continue;
+            }
+            if existing.state == PendingPushState::Staging {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Another push is currently staging mutations on '{}'; wait for it to finish before starting a new push.",
+                        target.url
+                    ),
+                ));
+            }
+            if existing.state == PendingPushState::Confirming {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "A rollback confirmation request is currently in flight for '{}'; wait for it to finish before starting a new push.",
+                        target.url
+                    ),
+                ));
+            }
+            if existing.state == PendingPushState::AwaitingConfirm && now_inst < existing.deadline {
+                let rem = (existing.deadline - now_inst).as_secs();
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Another staged push is currently awaiting confirmation on '{}' ({}s remaining in rollback window).",
+                        target.url, rem
+                    ),
+                ));
+            }
+        }
+        guard.insert(
+            target.id,
+            PendingPush {
+                audit_id: 0,
+                target_url_key: target_url_key.clone(),
+                rollback_revision: String::new(),
+                deadline: now_inst + Duration::from_secs(st.rollback_window_secs.max(60)),
+                state: PendingPushState::Staging,
+            },
+        );
+    }
+    let mut _staging_guard = StagingGuard {
+        state: Arc::clone(&st),
+        target_id: target.id,
+        url_key: target_url_key.clone(),
+        disarmed: false,
+    };
+
+    let (api_key, api_secret) = st
+        .load_target_key_file(&target.key_file)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let ops_json = ops_summary_json(&plan);
+    let asrt_sum = format_assertion_summary(&plan);
+    let audit_id = st
+        .db
+        .lock()
+        .unwrap()
+        .insert_push_audit(
+            Some(target.id),
+            &target.url,
+            "pending",
+            &ops_json,
+            &asrt_sum,
+            None,
+            None,
+            Some(base_id),
+            if force_override {
+                "Safety gate overridden by operator; staging OPNsense MVC mutations"
+            } else {
+                "Staging OPNsense MVC mutations"
+            },
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let outcome = match opnsense_client::execute_filter_push_batch(
+        &target.url,
+        &api_key,
+        &api_secret,
+        target.insecure_tls,
+        &plan.operations,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(batch_err) => {
+            let err_detail = serde_json::to_string(&batch_err)
+                .unwrap_or_else(|_| batch_err.error.clone());
+            let err_mode = if batch_err.outcome_unknown {
+                "outcome_unknown"
+            } else {
+                "failed"
+            };
+            let _ = st.db.lock().unwrap().update_push_audit_status(
+                audit_id,
+                err_mode,
+                None,
+                None,
+                &err_detail,
+            );
+            return Err((StatusCode::BAD_GATEWAY, err_detail));
+        }
+    };
+
+    if let Some(ref rev) = outcome.rollback_revision {
+        let window_secs = st.rollback_window_secs;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(window_secs);
+        let expires_at_iso =
+            (Utc::now() + chrono::Duration::seconds(window_secs as i64)).to_rfc3339();
+        let detail = if force_override {
+            format!(
+                "Applied {} op(s) with safety-gate override; awaiting confirmation within {}s",
+                outcome.completed_ops.len(),
+                window_secs
+            )
+        } else {
+            format!(
+                "Applied {} op(s); awaiting connectivity confirmation within {}s",
+                outcome.completed_ops.len(),
+                window_secs
+            )
+        };
+        let _ = st.db.lock().unwrap().update_push_audit_status(
+            audit_id,
+            "applied",
+            Some(rev),
+            Some(&expires_at_iso),
+            &detail,
+        );
+
+        let pending = PendingPush {
+            audit_id,
+            target_url_key,
+            rollback_revision: rev.clone(),
+            deadline,
+            state: PendingPushState::AwaitingConfirm,
+        };
+        st.pending_pushes.lock().unwrap().insert(target.id, pending);
+        _staging_guard.disarmed = true;
+
+        // Background dead-man's-switch expiration tracker (marks audit row expired_unverified)
+        let bg_st = Arc::clone(&st);
+        let bg_tid = target.id;
+        let bg_rev = rev.clone();
+        let bg_audit = audit_id;
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let should_mark = {
+                let mut map = bg_st.pending_pushes.lock().unwrap();
+                if let Some(p) = map.get_mut(&bg_tid)
+                    && p.audit_id == bg_audit
+                    && p.rollback_revision == bg_rev
+                    && p.state == PendingPushState::AwaitingConfirm
+                {
+                    p.state = PendingPushState::Expired;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_mark {
+                let _ = bg_st.db.lock().unwrap().update_push_audit_status(
+                    bg_audit,
+                    "expired_unverified",
+                    Some(&bg_rev),
+                    None,
+                    "Confirmation window expired without confirmation; remote rollback was not independently verified. Re-sync firewall to confirm state.",
+                );
+            }
+        });
+
+        Ok(Json(PushApplyResp {
+            audit_id,
+            target_id: target.id,
+            target_url: target.url,
+            mode: "applied".to_string(),
+            rollback_revision: Some(rev.clone()),
+            rollback_supported: true,
+            savepoint_used: outcome.savepoint_used,
+            rollback_window_secs: window_secs,
+            expires_at: Some(expires_at_iso),
+            completed_ops: outcome.completed_ops,
+            unsupported_legacy_count: plan.unsupported_legacy_rules.len(),
+            override_used: force_override,
+        }))
+    } else {
+        // Target applied directly without returning a rollback_revision (e.g. OPNsense 26.7+)
+        let detail = format!(
+            "Applied {} op(s) directly (target did not return a rollback_revision; no 60s auto-revert window active).",
+            outcome.completed_ops.len()
+        );
+        let _ = st.db.lock().unwrap().update_push_audit_status(
+            audit_id,
+            "confirmed",
+            None,
+            None,
+            &detail,
+        );
+        Ok(Json(PushApplyResp {
+            audit_id,
+            target_id: target.id,
+            target_url: target.url,
+            mode: "confirmed".to_string(),
+            rollback_revision: None,
+            rollback_supported: false,
+            savepoint_used: outcome.savepoint_used,
+            rollback_window_secs: 0,
+            expires_at: None,
+            completed_ops: outcome.completed_ops,
+            unsupported_legacy_count: plan.unsupported_legacy_rules.len(),
+            override_used: force_override,
+        }))
+    }
+}
+
+fn release_confirming_state(
+    st: &AppState,
+    target_id: i64,
+    rev: &str,
+    audit_id: i64,
+    reason: &str,
+) {
+    let mut expired_now = false;
+    {
+        let mut map = st.pending_pushes.lock().unwrap();
+        if let Some(p) = map.get_mut(&target_id)
+            && p.rollback_revision == rev
+            && p.state == PendingPushState::Confirming
+        {
+            if tokio::time::Instant::now() >= p.deadline {
+                p.state = PendingPushState::Expired;
+                expired_now = true;
+            } else {
+                p.state = PendingPushState::AwaitingConfirm;
+            }
+        }
+    }
+    if expired_now {
+        let _ = st.db.lock().unwrap().update_push_audit_status(
+            audit_id,
+            "expired_unverified",
+            Some(rev),
+            None,
+            &format!("{reason} and confirmation window expired without remote verification."),
+        );
+    }
+}
+
+async fn whatif_push_confirm(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushConfirmReq>,
+) -> Result<Json<PushConfirmResp>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+    let rev = opnsense_client::validate_revision_token(&req.rollback_revision)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        .to_string();
+
+    // Atomically validate active PendingPush and transition AwaitingConfirm -> Confirming
+    // under mutex BEFORE any .await. Never trust caller-supplied audit_id or bypass missing state.
+    let (audit_id, expired_audit_to_mark) = {
+        let mut map = st.pending_pushes.lock().unwrap();
+        let Some(p) = map.get_mut(&req.target_id) else {
+            return Err((
+                StatusCode::CONFLICT,
+                "No active staged push awaiting confirmation for this target.".to_string(),
+            ));
+        };
+        if p.rollback_revision != rev {
+            return Err((
+                StatusCode::CONFLICT,
+                "Rollback revision does not match the active staged push for this target."
+                    .to_string(),
+            ));
+        }
+        if let Some(req_aid) = req.audit_id
+            && req_aid != p.audit_id
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "Audit record ID does not match the active staged push for this target."
+                    .to_string(),
+            ));
+        }
+        match p.state {
+            PendingPushState::Staging => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Push is still staging mutations; wait for staging to complete.".to_string(),
+                ));
+            }
+            PendingPushState::Confirmed => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "This staged push was already confirmed.".to_string(),
+                ));
+            }
+            PendingPushState::Confirming => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Confirmation is already in progress for this target.".to_string(),
+                ));
+            }
+            PendingPushState::Expired => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Confirmation window expired before confirmation; remote rollback was not independently verified. Re-sync target to confirm state."
+                        .to_string(),
+                ));
+            }
+            PendingPushState::OutcomeUnknown => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Previous cancelRollback attempt failed; remote firewall state is unknown. Re-sync target to confirm state."
+                        .to_string(),
+                ));
+            }
+            PendingPushState::AwaitingConfirm => {
+                if tokio::time::Instant::now() >= p.deadline {
+                    p.state = PendingPushState::Expired;
+                    (p.audit_id, Some(p.audit_id))
+                } else {
+                    p.state = PendingPushState::Confirming;
+                    (p.audit_id, None)
+                }
+            }
+        }
+    };
+
+    if let Some(exp_id) = expired_audit_to_mark {
+        let _ = st.db.lock().unwrap().update_push_audit_status(
+            exp_id,
+            "expired_unverified",
+            Some(&rev),
+            None,
+            "Confirmation arrived after confirmation window expired; remote rollback was not independently verified.",
+        );
+        return Err((
+            StatusCode::CONFLICT,
+            "The confirmation window expired before confirmation; remote rollback was not independently verified. Re-sync firewall to confirm state."
+                .to_string(),
+        ));
+    }
+
+    let target = match st.db.lock().unwrap().get_target(req.target_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            release_confirming_state(&st, req.target_id, &rev, audit_id, "Fleet target not found");
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("Fleet target #{} not found", req.target_id),
+            ));
+        }
+        Err(e) => {
+            release_confirming_state(&st, req.target_id, &rev, audit_id, "Database error");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+        }
+    };
+    let (api_key, api_secret) = match st.load_target_key_file(&target.key_file) {
+        Ok(ks) => ks,
+        Err(e) => {
+            release_confirming_state(&st, req.target_id, &rev, audit_id, "Key file error");
+            return Err((StatusCode::BAD_REQUEST, e));
+        }
+    };
+
+    // 1. Verify target connectivity before cancelling rollback
+    let probe = opnsense_client::probe_opnsense_connectivity(
+        &target.url,
+        &api_key,
+        &api_secret,
+        target.insecure_tls,
+    )
+    .await;
+    if !probe.reachable {
+        release_confirming_state(
+            &st,
+            req.target_id,
+            &rev,
+            audit_id,
+            &format!("Target unreachable ({})", probe.detail),
+        );
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Cannot confirm rollback: target reachability probe failed ({}). OPNsense will auto-revert when the timer expires.",
+                probe.detail
+            ),
+        ));
+    }
+
+    // 2. Call POST /api/firewall/filter/cancelRollback/{revision}
+    match opnsense_client::cancel_filter_rollback(
+        &target.url,
+        &api_key,
+        &api_secret,
+        target.insecure_tls,
+        &rev,
+    )
+    .await
+    {
+        Ok(_) => {
+            {
+                let mut map = st.pending_pushes.lock().unwrap();
+                if let Some(p) = map.get_mut(&req.target_id)
+                    && p.rollback_revision == rev
+                {
+                    p.state = PendingPushState::Confirmed;
+                }
+            }
+            let _ = st.db.lock().unwrap().update_push_audit_status(
+                audit_id,
+                "confirmed",
+                Some(&rev),
+                None,
+                &format!(
+                    "Connectivity verified ({}ms) and rollback cancelled on OPNsense.",
+                    probe.latency_ms
+                ),
+            );
+            Ok(Json(PushConfirmResp {
+                audit_id: Some(audit_id),
+                target_id: req.target_id,
+                rollback_revision: rev,
+                mode: "confirmed".to_string(),
+                confirmed: true,
+                probe,
+                detail: "Connectivity verified and OPNsense rollback cancelled. Changes are permanent."
+                    .to_string(),
+            }))
+        }
+        Err(err) => {
+            {
+                let mut map = st.pending_pushes.lock().unwrap();
+                if let Some(p) = map.get_mut(&req.target_id)
+                    && p.rollback_revision == rev
+                {
+                    p.state = PendingPushState::OutcomeUnknown;
+                }
+            }
+            let _ = st.db.lock().unwrap().update_push_audit_status(
+                audit_id,
+                "outcome_unknown",
+                Some(&rev),
+                None,
+                &format!("cancelRollback failed ({err}); remote firewall state is unverified. Re-sync firewall to confirm whether OPNsense reverted."),
+            );
+            Err((
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "OPNsense cancelRollback failed ({err}). Remote firewall state is unverified; re-sync the target to confirm whether OPNsense reverted."
+                ),
+            ))
+        }
+    }
+}
+
+async fn whatif_push_probe(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushProbeReq>,
+) -> Result<Json<PushProbeResp>, (StatusCode, String)> {
+    check_csrf(&st, &headers)?;
+
+    let (remaining_secs, expired, state_label, audit_id_opt, mark_expired_audit) = {
+        let mut map = st.pending_pushes.lock().unwrap();
+        if let Some(p) = map.get_mut(&req.target_id) {
+            let rev_matches = req
+                .rollback_revision
+                .as_deref()
+                .map(|r| r.trim() == p.rollback_revision)
+                .unwrap_or(true);
+            if rev_matches {
+                let now_inst = tokio::time::Instant::now();
+                let mut mark_db = None;
+                if p.state == PendingPushState::AwaitingConfirm && now_inst >= p.deadline {
+                    p.state = PendingPushState::Expired;
+                    mark_db = Some((p.audit_id, p.rollback_revision.clone()));
+                }
+                let rem = if now_inst < p.deadline {
+                    (p.deadline - now_inst).as_secs()
+                } else {
+                    0
+                };
+                let (exp, lbl) = match p.state {
+                    PendingPushState::Staging => (false, "staging"),
+                    PendingPushState::AwaitingConfirm => (false, "awaiting_confirm"),
+                    PendingPushState::Confirming => (false, "confirming"),
+                    PendingPushState::Confirmed => (false, "confirmed"),
+                    PendingPushState::Expired => (true, "expired_unverified"),
+                    PendingPushState::OutcomeUnknown => (true, "outcome_unknown"),
+                };
+                (rem, exp, lbl.to_string(), Some(p.audit_id), mark_db)
+            } else {
+                (0, false, "idle".to_string(), None, None)
+            }
+        } else {
+            (0, false, "idle".to_string(), None, None)
+        }
+    };
+
+    if let Some((aid, rev)) = mark_expired_audit {
+        let _ = st.db.lock().unwrap().update_push_audit_status(
+            aid,
+            "expired_unverified",
+            Some(&rev),
+            None,
+            "Confirmation window expired without confirmation; remote rollback was not independently verified. Re-sync firewall to confirm state.",
+        );
+    }
+
+    let target = st
+        .db
+        .lock()
+        .unwrap()
+        .get_target(req.target_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Fleet target #{} not found", req.target_id),
+            )
+        })?;
+    let (api_key, api_secret) = st
+        .load_target_key_file(&target.key_file)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let probe = opnsense_client::probe_opnsense_connectivity(
+        &target.url,
+        &api_key,
+        &api_secret,
+        target.insecure_tls,
+    )
+    .await;
+
+    Ok(Json(PushProbeResp {
+        target_id: req.target_id,
+        reachable: probe.reachable,
+        latency_ms: probe.latency_ms,
+        status_code: probe.status_code,
+        detail: probe.detail,
+        remaining_secs,
+        expired,
+        state: state_label,
+        audit_id: audit_id_opt,
+    }))
+}
+
+async fn list_push_audit_http(
+    State(st): State<Arc<AppState>>,
+) -> Result<Json<Vec<PushAuditEntry>>, (StatusCode, String)> {
+    let entries = st
+        .db
+        .lock()
+        .unwrap()
+        .list_push_audit(100)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(entries))
 }
 
 async fn export_patched_xml(
@@ -1377,23 +3600,33 @@ async fn export_patched_xml(
 ) -> Result<Json<ExportXmlResp>, (StatusCode, String)> {
     check_csrf(&st, &headers)?;
     let active_id = *st.active_id.lock().unwrap();
-    let hostname = st.active.lock().unwrap().hostname.clone();
+    let active_snap = st.active.lock().unwrap().clone();
+    if !active_snap.platform.supports_xml_patch() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "XML export is not supported for {} snapshots (read-only). Only OPNsense and pfSense config.xml backups support patched XML export.",
+                active_snap.platform.display_name()
+            ),
+        ));
+    }
     let raw_xml = st
         .db
         .lock()
         .unwrap()
         .get_raw_xml(active_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "Active snapshot has no raw config.xml attached. Upload a config.xml backup to export a patched XML file."
-                    .to_string(),
-            )
-        })?;
-    let patched = patch_config_xml(&raw_xml, &req.rules)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if raw_xml.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Active snapshot has no raw config.xml attached. Upload a config.xml backup to export a patched XML file."
+                .to_string(),
+        ));
+    }
+    let patched = patch_snapshot_xml(&active_snap, raw_xml.as_deref(), &req.rules)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let safe_host: String = hostname
+    let safe_host: String = active_snap
+        .hostname
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
@@ -1654,13 +3887,15 @@ async fn push_geoip_opnsense(
         }
     });
 
-    let target_opt = st
-        .db
-        .lock()
-        .unwrap()
-        .list_targets()
-        .ok()
-        .and_then(|v| v.into_iter().next());
+    let target_opt = {
+        let db = st.db.lock().unwrap();
+        if let Some(tid) = req.target_id {
+            db.get_target(tid)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        } else {
+            db.list_targets().ok().and_then(|v| v.into_iter().next())
+        }
+    };
 
     let mut live_existing: Option<Vec<String>> = None;
     if let Some(ref t) = target_opt {
@@ -1760,7 +3995,15 @@ mod tests {
         let mut modified = snap.rules.clone();
         // Disable the shadowed rule (#4)
         modified[3].enabled = false;
-        let res = compute_whatif(&snap, modified, &ComplianceProfile::Standard, &[], "2026-12-05");
+        let res = compute_whatif(
+            &snap,
+            modified,
+            &std::collections::HashMap::new(),
+            &ComplianceProfile::Standard,
+            &[],
+            &[],
+            "2026-12-05",
+        );
         assert!(res.score_after > res.score_before);
         assert!(res.findings_resolved.iter().any(|f| f.code == "SHADOWED_RULE"));
     }
@@ -1798,5 +4041,1578 @@ mod tests {
         assert!(etag_matches(tag.strip_prefix("W/").unwrap(), &tag));
         assert!(etag_matches("*", &tag));
         assert!(!etag_matches("W/\"deadbeef\"", &tag));
+    }
+
+    #[test]
+    fn cli_arg_parsing_handles_mcp_and_rejects_invalid_flags() {
+        assert!(matches!(
+            parse_cli_args(["gateview".to_string()]),
+            Ok(CliCommand::ServeHttp)
+        ));
+        assert!(matches!(
+            parse_cli_args(["gateview".to_string(), "--help".to_string()]),
+            Ok(CliCommand::ShowHelp)
+        ));
+        let mcp = parse_cli_args([
+            "gateview".to_string(),
+            "--mcp".to_string(),
+            "--snapshot-xml".to_string(),
+            "/tmp/test.xml".to_string(),
+            "--db=/tmp/test.db".to_string(),
+        ])
+        .unwrap();
+        match mcp {
+            CliCommand::RunMcp(opts) => {
+                assert_eq!(opts.snapshot_xml, Some(PathBuf::from("/tmp/test.xml")));
+                assert_eq!(opts.db_path, Some(PathBuf::from("/tmp/test.db")));
+            }
+            _ => panic!("expected RunMcp"),
+        }
+        assert!(parse_cli_args(["gateview".to_string(), "--snapshot-xml".to_string(), "a.xml".to_string()]).is_err());
+        assert!(parse_cli_args(["gateview".to_string(), "--bogus".to_string()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn http_assertions_csrf_crud_import_run_and_whatif_deltas() {
+        let complex_xml = include_str!("../../../fixtures/homelab-complex-test.xml");
+        let snap = parse_config_xml(complex_xml, "xml:homelab-complex-test.xml", "2026-12-24T00:00:00Z")
+            .unwrap();
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let snap_id = db.insert_with_xml(&snap, "Lab", Some(complex_xml)).unwrap();
+        let token = "test-csrf-token-12345".to_string();
+        let state = Arc::new(AppState {
+            db: Mutex::new(db),
+            active_id: Mutex::new(snap_id),
+            active: Mutex::new(snap.clone()),
+            csrf_token: token.clone(),
+            auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-1"),
+            gitops_lock: tokio::sync::Mutex::new(()),
+            geoip_resolver: geoip::GeoIpResolver::load_default(),
+            pending_pushes: Mutex::new(std::collections::HashMap::new()),
+            rollback_window_secs: 60,
+            key_dir_override: None,
+        });
+
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Mutating routes MUST reject missing CSRF token with 403
+        let unauth_post = client
+            .post(format!("{base}/api/assertions"))
+            .json(&serde_json::json!({
+                "name": "Unauth test",
+                "src_zone": "opt4",
+                "src_ip": "10.0.40.50",
+                "dst_ip": "10.0.20.10",
+                "protocol": "tcp",
+                "dst_port": 443,
+                "expected_action": "block"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_post.status(), StatusCode::FORBIDDEN);
+
+        let unauth_run = client
+            .post(format!("{base}/api/assertions/run"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_run.status(), StatusCode::FORBIDDEN);
+
+        let unauth_import = client
+            .post(format!("{base}/api/assertions/import"))
+            .json(&serde_json::json!([]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_import.status(), StatusCode::FORBIDDEN);
+
+        // 2. Create assertion with valid CSRF token
+        let created_resp = client
+            .post(format!("{base}/api/assertions"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "name": "IoT DNS to MGMT allowed",
+                "src_zone": "opt4",
+                "src_ip": "10.0.40.50",
+                "dst_ip": "10.0.10.2",
+                "protocol": "udp",
+                "dst_port": 53,
+                "expected_action": "pass",
+                "notes": "Core DNS check"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let created: PolicyAssertion = created_resp.json().await.unwrap();
+        assert!(created.id.starts_with("asrt-"));
+
+        // 3. GET /api/assertions and GET /api/snapshot both include passing report
+        let list_json: serde_json::Value = client
+            .get(format!("{base}/api/assertions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_json["report"]["passed"], 1);
+        assert_eq!(list_json["report"]["failed"], 0);
+
+        let snap_bundle: serde_json::Value = client
+            .get(format!("{base}/api/snapshot"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snap_bundle["assertion_report"]["passed"], 1);
+        assert_eq!(snap_bundle["assertions"].as_array().unwrap().len(), 1);
+
+        // 4. What-If: disabling floating DNS pass rule flips assertion PASS -> FAIL (regression!)
+        let mut modified_rules = snap.rules.clone();
+        let dns_rule = modified_rules
+            .iter_mut()
+            .find(|r| r.description.to_lowercase().contains("dns") && r.floating)
+            .expect("floating DNS pass rule exists in complex fixture");
+        dns_rule.enabled = false;
+
+        let whatif_json: serde_json::Value = client
+            .post(format!("{base}/api/whatif"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "profile": "standard",
+                "rules": modified_rules
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(whatif_json["assertions_before"]["passed"], 1);
+        assert_eq!(whatif_json["assertions_after"]["failed"], 1);
+        assert_eq!(
+            whatif_json["assertion_regressions"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            whatif_json["assertion_regressions"][0]["assertion_id"],
+            created.id
+        );
+
+        // 5. PUT update + POST run + POST import (valid + malformed) + DELETE
+        let upd_resp = client
+            .put(format!("{base}/api/assertions/{}", created.id))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "name": "IoT DNS paused",
+                "src_zone": "opt4",
+                "src_ip": "10.0.40.50",
+                "dst_ip": "10.0.10.2",
+                "protocol": "udp",
+                "dst_port": 53,
+                "expected_action": "pass",
+                "enabled": false,
+                "notes": "Updated"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+
+        let run_json: serde_json::Value = client
+            .post(format!("{base}/api/assertions/run"))
+            .header("X-Gateview-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(run_json["skipped"], 1);
+
+        // Malformed import rejected cleanly without mutating DB
+        let bad_imp = client
+            .post(format!("{base}/api/assertions/import"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "schema": "gateview.assertions.v1",
+                "assertions": [{
+                    "name": "Bad IP",
+                    "src_zone": "opt4",
+                    "src_ip": "999.999.999.999",
+                    "dst_ip": "10.0.20.10",
+                    "protocol": "tcp",
+                    "dst_port": 443,
+                    "expected_action": "block"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_imp.status(), StatusCode::BAD_REQUEST);
+
+        let ok_imp = client
+            .post(format!("{base}/api/assertions/import"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "mode": "merge",
+                "suite": {
+                    "schema": "gateview.assertions.v1",
+                    "assertions": [{
+                        "id": "imp-iot-block",
+                        "name": "IoT lateral blocked",
+                        "src_zone": "IOT",
+                        "src_ip": "10.0.40.50",
+                        "dst_ip": "10.0.20.10",
+                        "protocol": "tcp",
+                        "dst_port": 443,
+                        "expected_action": "block",
+                        "enabled": true,
+                        "notes": "Imported"
+                    }]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_imp.status(), StatusCode::OK);
+        let imp_body: serde_json::Value = ok_imp.json().await.unwrap();
+        assert_eq!(imp_body["imported"], 1);
+        assert_eq!(imp_body["report"]["passed"], 1);
+        assert_eq!(imp_body["report"]["skipped"], 1);
+
+        let del_unauth = client
+            .delete(format!("{base}/api/assertions/imp-iot-block"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_unauth.status(), StatusCode::FORBIDDEN);
+
+        let del_ok = client
+            .delete(format!("{base}/api/assertions/imp-iot-block"))
+            .header("X-Gateview-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), StatusCode::NO_CONTENT);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_hosts_csrf_crud_import_bundle_and_whatif_consolidation() {
+        let complex_xml = include_str!("../../../fixtures/homelab-complex-test.xml");
+        let snap = parse_config_xml(
+            complex_xml,
+            "xml:homelab-complex-test.xml",
+            "2026-12-24T00:00:00Z",
+        )
+        .unwrap();
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let snap_id = db.insert_with_xml(&snap, "Lab", Some(complex_xml)).unwrap();
+        let token = "test-csrf-token-hosts".to_string();
+        let state = Arc::new(AppState {
+            db: Mutex::new(db),
+            active_id: Mutex::new(snap_id),
+            active: Mutex::new(snap.clone()),
+            csrf_token: token.clone(),
+            auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-1"),
+            gitops_lock: tokio::sync::Mutex::new(()),
+            geoip_resolver: geoip::GeoIpResolver::load_default(),
+            pending_pushes: Mutex::new(std::collections::HashMap::new()),
+            rollback_window_secs: 60,
+            key_dir_override: None,
+        });
+
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. CSRF required for POST /api/hosts/import and DELETE /api/hosts/{ip}
+        let unauth_imp = client
+            .post(format!("{base}/api/hosts/import"))
+            .json(&serde_json::json!([{"ip": "10.0.20.10", "hostname": "proxy"}]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_imp.status(), StatusCode::FORBIDDEN);
+
+        let unauth_del = client
+            .delete(format!("{base}/api/hosts/10.0.20.10"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_del.status(), StatusCode::FORBIDDEN);
+
+        // 2. Import Tailscale JSON + simple JSON
+        let ts_imp = client
+            .post(format!("{base}/api/hosts/import"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "Self": {"HostName": "sigmamini", "DNSName": "sigmamini.tail.ts.net.", "TailscaleIPs": ["100.64.0.5"], "OS": "macOS"},
+                "Peer": {"p1": {"HostName": "reverse-proxy", "DNSName": "reverse-proxy.lab.local.", "TailscaleIPs": ["10.0.20.10"], "OS": "linux"}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ts_imp.status(), StatusCode::OK);
+        let ts_body: serde_json::Value = ts_imp.json().await.unwrap();
+        assert_eq!(ts_body["format"], "tailscale_status");
+        assert_eq!(ts_body["imported"], 2);
+
+        // 3. GET /api/hosts returns imported records
+        let hosts_get: serde_json::Value = client
+            .get(format!("{base}/api/hosts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hosts_get["hosts"].as_array().unwrap().len(), 2);
+
+        // 4. GET /api/snapshot returns Milestone 2 fields: hosts, rule_activity, consolidations, exposure
+        let bundle: serde_json::Value = client
+            .get(format!("{base}/api/snapshot"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bundle["hosts"].as_array().unwrap().len(), 2);
+        assert!(!bundle["rule_activity"].as_array().unwrap().is_empty());
+        assert!(bundle["exposure"]["summary"]["active_paths"].as_u64().unwrap() >= 4);
+        let proxy_exp = bundle["exposure"]["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["target"] == "10.0.20.10")
+            .expect("exposure path for 10.0.20.10");
+        assert_eq!(proxy_exp["target_hosts"][0]["hostname"], "reverse-proxy");
+
+        // 5. What-If with extra_aliases resolves cleanly without UNRESOLVED_ALIAS
+        let mut wi_rules = snap.rules.clone();
+        wi_rules[0].dst_port = Some("GV_TestPorts".to_string());
+        let mut extra_aliases = std::collections::HashMap::new();
+        extra_aliases.insert(
+            "GV_TestPorts".to_string(),
+            Alias {
+                name: "GV_TestPorts".into(),
+                alias_type: "port".into(),
+                values: vec!["80".into(), "443".into()],
+                description: "Proposed port alias".into(),
+                enabled: true,
+            },
+        );
+        let wi_resp: serde_json::Value = client
+            .post(format!("{base}/api/whatif"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "profile": "standard",
+                "rules": wi_rules,
+                "extra_aliases": extra_aliases
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !wi_resp["findings_added"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "UNRESOLVED_ALIAS")
+        );
+
+        // 6. DELETE /api/hosts/{ip}
+        let del_ok = client
+            .delete(format!("{base}/api/hosts/100.64.0.5"))
+            .header("X-Gateview-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), StatusCode::NO_CONTENT);
+
+        let del_missing = client
+            .delete(format!("{base}/api/hosts/100.64.0.5"))
+            .header("X-Gateview-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_whatif_push_csrf_safety_gate_and_mock_opnsense_lifecycle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Shared mock OPNsense state tracking every API call made
+        #[derive(Default)]
+        struct MockOpnState {
+            calls: Mutex<Vec<String>>,
+            fail_set_rule: AtomicBool,
+            use_savepoint: AtomicBool,
+        }
+        let mock_state = Arc::new(MockOpnState::default());
+        let ms_clone = Arc::clone(&mock_state);
+
+        let mock_app = Router::new()
+            .route(
+                "/api/firewall/filter/searchRule",
+                get({
+                    let ms = Arc::clone(&ms_clone);
+                    move || async move {
+                        ms.calls.lock().unwrap().push("GET searchRule".into());
+                        Json(serde_json::json!({
+                            "total": 2,
+                            "rows": [
+                                {"uuid": "14c59bec-d449-4e93-a089-a3de39db026e"},
+                                {"uuid": "24c59bec-d449-4e93-a089-a3de39db026f"}
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/savepoint",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move || async move {
+                        ms.calls.lock().unwrap().push("POST savepoint".into());
+                        if ms.use_savepoint.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({"revision": "sp-9001"})),
+                            )
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({"message": "not found"})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/addRule",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move || async move {
+                        ms.calls.lock().unwrap().push("POST addRule".into());
+                        Json(serde_json::json!({
+                            "result": "saved",
+                            "uuid": "99999999-1111-2222-3333-444444444444"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/setRule/{uuid}",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move |Path(uuid): Path<String>| async move {
+                        ms.calls.lock().unwrap().push(format!("POST setRule/{uuid}"));
+                        if ms.fail_set_rule.load(Ordering::SeqCst) {
+                            // OPNsense returns HTTP 200 with logical failure JSON!
+                            Json(serde_json::json!({
+                                "result": "failed",
+                                "validations": {"rule.destination_port": "invalid port"}
+                            }))
+                        } else {
+                            Json(serde_json::json!({"result": "saved"}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/toggleRule/{uuid}/{flag}",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move |Path((uuid, flag)): Path<(String, String)>| async move {
+                        ms.calls
+                            .lock()
+                            .unwrap()
+                            .push(format!("POST toggleRule/{uuid}/{flag}"));
+                        Json(serde_json::json!({"result": "disabled", "changed": true}))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/delRule/{uuid}",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move |Path(uuid): Path<String>| async move {
+                        ms.calls.lock().unwrap().push(format!("POST delRule/{uuid}"));
+                        Json(serde_json::json!({"result": "deleted"}))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/apply",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move || async move {
+                        ms.calls.lock().unwrap().push("POST apply".into());
+                        Json(serde_json::json!({
+                            "status": "OK",
+                            "rollback_revision": "rb-1700000001"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/apply/{rev}",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move |Path(rev): Path<String>| async move {
+                        ms.calls.lock().unwrap().push(format!("POST apply/{rev}"));
+                        Json(serde_json::json!({
+                            "status": "OK",
+                            "rollback_revision": rev
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/revert/{rev}",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move |Path(rev): Path<String>| async move {
+                        ms.calls.lock().unwrap().push(format!("POST revert/{rev}"));
+                        Json(serde_json::json!({"status": "OK"}))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/cancelRollback/{rev}",
+                post({
+                    let ms = Arc::clone(&ms_clone);
+                    move |Path(rev): Path<String>| async move {
+                        ms.calls
+                            .lock()
+                            .unwrap()
+                            .push(format!("POST cancelRollback/{rev}"));
+                        Json(serde_json::json!({"status": "OK"}))
+                    }
+                }),
+            )
+            .route(
+                "/api/firewall/filter/get",
+                get({
+                    let ms = Arc::clone(&ms_clone);
+                    move || async move {
+                        ms.calls.lock().unwrap().push("GET filter/get".into());
+                        Json(serde_json::json!({"filter": {}}))
+                    }
+                }),
+            );
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_url = format!("http://{mock_addr}");
+        let mock_task = tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        // Temporary confined key directory for test
+        let key_dir = std::env::temp_dir().join(format!(
+            "gateview-push-keydir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&key_dir);
+        std::fs::create_dir_all(&key_dir).unwrap();
+        let key_file_path = key_dir.join("test-opnsense.txt");
+        std::fs::write(&key_file_path, "key=TEST_KEY_ABC\nsecret=TEST_SECRET_XYZ\n").unwrap();
+
+        // Build an OPNsense API snapshot matching mock_addr
+        let snap = FirewallSnapshot {
+            platform: Platform::OpnSense,
+            source: format!("opnsense-api:{mock_addr}"),
+            hostname: mock_addr.to_string(),
+            captured_at: "2026-12-24T00:00:00Z".into(),
+            interfaces: vec![
+                Interface {
+                    id: "wan".into(),
+                    name: "WAN".into(),
+                    device: "em0".into(),
+                    enabled: true,
+                    cidr: Some("203.0.113.10/24".into()),
+                    ip_address: Some("203.0.113.10".into()),
+                    vlan_tag: None,
+                    status: Some("up".into()),
+                },
+                Interface {
+                    id: "lan".into(),
+                    name: "LAN".into(),
+                    device: "em1".into(),
+                    enabled: true,
+                    cidr: Some("10.0.10.1/24".into()),
+                    ip_address: Some("10.0.10.1".into()),
+                    vlan_tag: None,
+                    status: Some("up".into()),
+                },
+                Interface {
+                    id: "opt2".into(),
+                    name: "IOT".into(),
+                    device: "em2".into(),
+                    enabled: true,
+                    cidr: Some("10.0.30.1/24".into()),
+                    ip_address: Some("10.0.30.1".into()),
+                    vlan_tag: Some(30),
+                    status: Some("up".into()),
+                },
+            ],
+            aliases: std::collections::HashMap::new(),
+            nat_rules: vec![],
+            rules: vec![
+                FilterRule {
+                    id: "14c59bec-d449-4e93-a089-a3de39db026e".into(),
+                    order: 1,
+                    enabled: true,
+                    floating: false,
+                    automatic: false,
+                    quick: true,
+                    action: RuleAction::Pass,
+                    interface: "lan".into(),
+                    direction: Direction::In,
+                    ip_family: IpFamily::Inet,
+                    protocol: "any".into(),
+                    src: "lan".into(),
+                    src_not: false,
+                    src_port: None,
+                    dst: "any".into(),
+                    dst_not: false,
+                    dst_port: None,
+                    gateway: None,
+                    log: false,
+                    description: "Allow LAN out".into(),
+                    stats: None,
+                },
+                FilterRule {
+                    id: "24c59bec-d449-4e93-a089-a3de39db026f".into(),
+                    order: 2,
+                    enabled: true,
+                    floating: false,
+                    automatic: false,
+                    quick: true,
+                    action: RuleAction::Block,
+                    interface: "opt2".into(),
+                    direction: Direction::In,
+                    ip_family: IpFamily::Inet,
+                    protocol: "any".into(),
+                    src: "opt2".into(),
+                    src_not: false,
+                    src_port: None,
+                    dst: "10.0.10.0/24".into(),
+                    dst_not: false,
+                    dst_port: None,
+                    gateway: None,
+                    log: true,
+                    description: "Block IoT to LAN".into(),
+                    stats: None,
+                },
+            ],
+            active_states: None,
+            state_limit: None,
+            hosts: vec![],
+        };
+
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let snap_id = db.insert(&snap, "Lab").unwrap();
+        let target_id = db
+            .insert_target(
+                "Lab",
+                "Edge",
+                &mock_url,
+                key_file_path.to_str().unwrap(),
+                false,
+                0,
+                "opnsense",
+            )
+            .unwrap();
+        db.insert_assertion(&PolicyAssertion {
+            id: "asrt-iot-block".into(),
+            name: "Block IoT to LAN".into(),
+            src_zone: "opt2".into(),
+            src_ip: "10.0.30.50".into(),
+            dst_ip: "10.0.10.20".into(),
+            protocol: "tcp".into(),
+            dst_port: Some(443),
+            expected_action: pf_core::assertions::ExpectedAction::Block,
+            enabled: true,
+            notes: "".into(),
+        })
+        .unwrap();
+
+        let token = "test-csrf-token-push".to_string();
+        let state = Arc::new(AppState {
+            db: Mutex::new(db),
+            active_id: Mutex::new(snap_id),
+            active: Mutex::new(snap.clone()),
+            csrf_token: token.clone(),
+            auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-3"),
+            gitops_lock: tokio::sync::Mutex::new(()),
+            geoip_resolver: geoip::GeoIpResolver::load_default(),
+            pending_pushes: Mutex::new(std::collections::HashMap::new()),
+            rollback_window_secs: 2,
+            key_dir_override: Some(key_dir.clone()),
+        });
+
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. CSRF enforcement on all 4 mutating /api/whatif/push-* routes
+        for (path, payload) in [
+            ("/api/whatif/push-plan", serde_json::json!({"rules": snap.rules})),
+            ("/api/whatif/push-apply", serde_json::json!({"rules": snap.rules, "target_id": target_id})),
+            ("/api/whatif/push-confirm", serde_json::json!({"target_id": target_id, "rollback_revision": "rb-1"})),
+            ("/api/whatif/push-probe", serde_json::json!({"target_id": target_id})),
+        ] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "CSRF must block {path}");
+        }
+
+        // 2. Safety gate blocks live push on assertion regression unless force_override=true
+        let mut regressed = snap.rules.clone();
+        regressed[1].action = RuleAction::Pass; // flips Block IoT to LAN -> FAIL!
+        let plan_resp: serde_json::Value = client
+            .post(format!("{base}/api/whatif/push-plan"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "rules": regressed,
+                "target_id": target_id,
+                "record_audit": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plan_resp["plan"]["safety_gate"]["blocked_by_safety_gate"], true);
+        assert!(
+            mock_state.calls.lock().unwrap().is_empty(),
+            "dry-run push-plan must make ZERO outbound OPNsense calls"
+        );
+
+        let blocked_apply = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "rules": regressed,
+                "target_id": target_id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_apply.status(), StatusCode::CONFLICT);
+        assert!(mock_state.calls.lock().unwrap().is_empty());
+
+        // 3. Partial-failure mid-batch test (addRule succeeds, setRule fails logically with HTTP 200)
+        // Must NEVER call apply, and must compensate addRule via delRule!
+        mock_state.fail_set_rule.store(true, Ordering::SeqCst);
+        let mut partial_rules = snap.rules.clone();
+        partial_rules[0].log = true; // UpdateRule (will fail)
+        partial_rules.insert(
+            0,
+            FilterRule {
+                id: "draft-safe".into(),
+                order: 1,
+                enabled: true,
+                floating: false,
+                automatic: false,
+                quick: true,
+                action: RuleAction::Block,
+                interface: "wan".into(),
+                direction: Direction::In,
+                ip_family: IpFamily::Inet,
+                protocol: "tcp".into(),
+                src: "198.51.100.0/24".into(),
+                src_not: false,
+                src_port: None,
+                dst: "any".into(),
+                dst_not: false,
+                dst_port: Some("23".into()),
+                gateway: None,
+                log: true,
+                description: "Block Telnet scanner".into(),
+                stats: None,
+            },
+        );
+        let partial_resp = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "rules": partial_rules,
+                "target_id": target_id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(partial_resp.status(), StatusCode::BAD_GATEWAY);
+        let partial_body = partial_resp.text().await.unwrap();
+        assert!(partial_body.contains("\"apply_called\":false"));
+        assert!(partial_body.contains("99999999-1111-2222-3333-444444444444"));
+        {
+            let calls = mock_state.calls.lock().unwrap();
+            assert!(!calls.iter().any(|c| c.contains("apply")), "apply must NOT be called on mid-batch failure");
+            assert!(
+                calls.iter().any(|c| c == "POST delRule/99999999-1111-2222-3333-444444444444"),
+                "must compensate newly created rule on partial failure: {calls:?}"
+            );
+        }
+
+        // 4. Happy-path push -> apply (rollback_revision) -> probe -> confirm (cancelRollback)
+        mock_state.fail_set_rule.store(false, Ordering::SeqCst);
+        mock_state.calls.lock().unwrap().clear();
+        let apply_resp = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "rules": partial_rules,
+                "target_id": target_id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(apply_resp.status(), StatusCode::OK);
+        let apply_json: serde_json::Value = apply_resp.json().await.unwrap();
+        assert_eq!(apply_json["mode"], "applied");
+        assert_eq!(apply_json["rollback_supported"], true);
+        let rev = apply_json["rollback_revision"].as_str().unwrap().to_string();
+        assert_eq!(rev, "rb-1700000001");
+
+        let probe_json: serde_json::Value = client
+            .post(format!("{base}/api/whatif/push-probe"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "target_id": target_id,
+                "rollback_revision": rev
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(probe_json["reachable"], true);
+        assert_eq!(probe_json["expired"], false);
+
+        let confirm_resp = client
+            .post(format!("{base}/api/whatif/push-confirm"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "target_id": target_id,
+                "rollback_revision": rev
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirm_resp.status(), StatusCode::OK);
+        let confirm_json: serde_json::Value = confirm_resp.json().await.unwrap();
+        assert_eq!(confirm_json["mode"], "confirmed");
+        assert!(
+            mock_state
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "POST cancelRollback/rb-1700000001")
+        );
+
+        // 5. Rollback timeout path: apply with savepoint, let 2s timer expire without confirm
+        mock_state.use_savepoint.store(true, Ordering::SeqCst);
+        mock_state.calls.lock().unwrap().clear();
+        let apply2: serde_json::Value = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "rules": partial_rules,
+                "target_id": target_id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(apply2["rollback_revision"], "sp-9001");
+        assert_eq!(apply2["savepoint_used"], true);
+
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+
+        let expired_probe: serde_json::Value = client
+            .post(format!("{base}/api/whatif/push-probe"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "target_id": target_id,
+                "rollback_revision": "sp-9001"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(expired_probe["expired"], true);
+        assert_eq!(expired_probe["state"], "expired_unverified");
+
+        let late_confirm = client
+            .post(format!("{base}/api/whatif/push-confirm"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "target_id": target_id,
+                "rollback_revision": "sp-9001"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(late_confirm.status(), StatusCode::CONFLICT);
+
+        // 6. Verify GET /api/push-audit records dry_run, failed, confirmed, and rolled_back with ZERO secrets
+        let audit_list: Vec<PushAuditEntry> = client
+            .get(format!("{base}/api/push-audit"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let modes: Vec<&str> = audit_list.iter().map(|e| e.mode.as_str()).collect();
+        assert!(modes.contains(&"dry_run"), "missing dry_run in {modes:?}");
+        assert!(modes.contains(&"failed"), "missing failed in {modes:?}");
+        assert!(modes.contains(&"confirmed"), "missing confirmed in {modes:?}");
+        assert!(
+            modes.contains(&"expired_unverified"),
+            "missing expired_unverified in {modes:?}"
+        );
+        let serialized_audit = serde_json::to_string(&audit_list).unwrap();
+        assert!(!serialized_audit.contains("TEST_KEY_ABC"));
+        assert!(!serialized_audit.contains("TEST_SECRET_XYZ"));
+
+        // 7. Confirm path-traversal rejection & missing PendingPush rejection (Goldfish regression tests)
+        let traversal_confirm = client
+            .post(format!("{base}/api/whatif/push-confirm"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "target_id": target_id,
+                "rollback_revision": "../apply"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(traversal_confirm.status(), StatusCode::BAD_REQUEST);
+
+        let absent_confirm = client
+            .post(format!("{base}/api/whatif/push-confirm"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "target_id": 9999,
+                "rollback_revision": "rb-nonexistent",
+                "audit_id": audit_list[0].id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(absent_confirm.status(), StatusCode::CONFLICT);
+
+        server_task.abort();
+        mock_task.abort();
+        let _ = std::fs::remove_dir_all(&key_dir);
+    }
+
+    #[test]
+    fn cli_arg_parsing_supports_snapshot_config_and_rejects_both_flags() {
+        let parsed = parse_cli_args([
+            "gateview".to_string(),
+            "--mcp".to_string(),
+            "--snapshot-config".to_string(),
+            "/tmp/policy.hujson".to_string(),
+        ])
+        .unwrap();
+        match parsed {
+            CliCommand::RunMcp(opts) => {
+                assert_eq!(opts.snapshot_config, Some(PathBuf::from("/tmp/policy.hujson")));
+                assert_eq!(opts.snapshot_xml, None);
+            }
+            _ => panic!("expected RunMcp"),
+        }
+
+        // Cannot combine --snapshot-config and --snapshot-xml
+        assert!(
+            parse_cli_args([
+                "gateview".to_string(),
+                "--mcp".to_string(),
+                "--snapshot-config=a.hujson".to_string(),
+                "--snapshot-xml=b.xml".to_string(),
+            ])
+            .is_err()
+        );
+        // --snapshot-config without --mcp fails
+        assert!(
+            parse_cli_args([
+                "gateview".to_string(),
+                "--snapshot-config".to_string(),
+                "a.hujson".to_string(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_upload_config_multivendor_csrf_and_capability_honesty() {
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let snap = parse_config_xml(SAMPLE_XML, "fixture:opnsense-sample.xml", "2026-12-24T00:00:00Z")
+            .unwrap();
+        let init_id = db.insert_with_xml(&snap, "", Some(SAMPLE_XML)).unwrap();
+        let token = "test-csrf-token-4a".to_string();
+        let state = Arc::new(AppState {
+            db: Mutex::new(db),
+            active_id: Mutex::new(init_id),
+            active: Mutex::new(snap),
+            csrf_token: token.clone(),
+            auth: Arc::new(auth::AuthConfig::disabled_for_test()),
+            gitops_base_dir: std::env::temp_dir().join("gateview-test-unused-4"),
+            gitops_lock: tokio::sync::Mutex::new(()),
+            geoip_resolver: geoip::GeoIpResolver::load_default(),
+            pending_pushes: Mutex::new(std::collections::HashMap::new()),
+            rollback_window_secs: 60,
+            key_dir_override: None,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let app = build_app(state);
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // 1. CSRF required on /api/upload-config
+        let no_csrf = client
+            .post(format!("{base}/api/upload-config"))
+            .json(&serde_json::json!({
+                "config": include_str!("../../../fixtures/unifi-zbf-sample.json"),
+                "filename": "unifi-zbf-sample.json"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        // 2. Upload all 5 new vendor fixtures across /api/upload-config and backward-compatible /api/upload-xml
+        let vendor_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "/api/upload-config",
+                "unifi-zbf-sample.json",
+                include_str!("../../../fixtures/unifi-zbf-sample.json"),
+                "unifi",
+            ),
+            (
+                "/api/upload-xml",
+                "mikrotik-sample.rsc",
+                include_str!("../../../fixtures/mikrotik-sample.rsc"),
+                "mikrotik",
+            ),
+            (
+                "/api/upload-config",
+                "edgerouter-sample.boot",
+                include_str!("../../../fixtures/edgerouter-sample.boot"),
+                "edgeos",
+            ),
+            (
+                "/api/upload-config",
+                "proxmox-sample.fw",
+                include_str!("../../../fixtures/proxmox-sample.fw"),
+                "proxmox",
+            ),
+            (
+                "/api/upload-config",
+                "tailscale-policy-sample.hujson",
+                include_str!("../../../fixtures/tailscale-policy-sample.hujson"),
+                "tailscale",
+            ),
+        ];
+
+        for (endpoint, fname, content, expected_plat) in vendor_cases {
+            let body = if *endpoint == "/api/upload-xml" {
+                serde_json::json!({ "xml": content, "filename": fname, "client_name": "Branch" })
+            } else {
+                serde_json::json!({ "config": content, "filename": fname, "client_name": "Branch" })
+            };
+            let resp = client
+                .post(format!("{base}{endpoint}"))
+                .header("X-Gateview-Token", &token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "Upload failed for {fname} on {endpoint}"
+            );
+            let bundle: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(bundle["snapshot"]["platform"], *expected_plat);
+            assert_eq!(
+                bundle["has_raw_xml"], false,
+                "Non-XML platform {expected_plat} must report has_raw_xml = false"
+            );
+            assert!(!bundle["graph"]["nodes"].as_array().unwrap().is_empty());
+        }
+
+        // 3. Active snapshot is Tailscale: /api/xml/export and /api/whatif/push-apply must refuse honestly!
+        let export_refused = client
+            .post(format!("{base}/api/xml/export"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "rules": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(export_refused.status(), StatusCode::BAD_REQUEST);
+        let export_msg = export_refused.text().await.unwrap();
+        assert!(export_msg.contains("Tailscale"), "got: {export_msg}");
+
+        let push_refused = client
+            .post(format!("{base}/api/whatif/push-apply"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({ "rules": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(push_refused.status(), StatusCode::BAD_REQUEST);
+        let push_msg = push_refused.text().await.unwrap();
+        assert!(push_msg.contains("Tailscale"), "got: {push_msg}");
+
+        // 4. Genuine OPNsense XML via /api/upload-config STILL sets has_raw_xml = true
+        let xml_resp = client
+            .post(format!("{base}/api/upload-config"))
+            .header("X-Gateview-Token", &token)
+            .json(&serde_json::json!({
+                "config": SAMPLE_XML,
+                "filename": "opnsense-sample.xml"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(xml_resp.status(), StatusCode::OK);
+        let xml_bundle: serde_json::Value = xml_resp.json().await.unwrap();
+        assert_eq!(xml_bundle["snapshot"]["platform"], "opnsense");
+        assert_eq!(xml_bundle["has_raw_xml"], true);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_auth_health_login_cookie_bearer_proxy_and_gitops_end_to_end() {
+        let gitops_root = std::env::temp_dir().join(format!(
+            "gateview-http-gitops-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&gitops_root);
+        std::fs::create_dir_all(&gitops_root).unwrap();
+
+        let xml_with_secrets = format!(
+            "{}\n",
+            SAMPLE_XML.replace(
+                "<hostname>gateview-lab</hostname>",
+                "<hostname>gateview-lab</hostname><user><name>admin</name><password>HTTP_TEST_SECRET_PW</password><apikeys><item><key>HTTP_API_KEY</key><secret>HTTP_API_SECRET</secret></item></apikeys></user>"
+            )
+        );
+        let snap = parse_config_xml(&xml_with_secrets, "fixture:opnsense-sample.xml", "2026-12-24T12:00:00Z")
+            .unwrap();
+        let db = SnapshotDb::open_in_memory().unwrap();
+        let init_id = db
+            .insert_with_xml(&snap, "Homelab", Some(&xml_with_secrets))
+            .unwrap();
+
+        let csrf_token = "test-csrf-token-4b".to_string();
+        let auth_secret = "gv-test-token-4b-0123456789abcdef";
+        let auth_cfg = Arc::new(
+            auth::AuthConfig::from_env_values(
+                "0.0.0.0:8787",
+                Some(auth_secret.to_string()),
+                Some("Tailscale-User-Login".to_string()),
+                false,
+            )
+            .unwrap(),
+        );
+        let state = Arc::new(AppState {
+            db: Mutex::new(db),
+            active_id: Mutex::new(init_id),
+            active: Mutex::new(snap),
+            csrf_token: csrf_token.clone(),
+            auth: auth_cfg,
+            gitops_base_dir: gitops_root.clone(),
+            gitops_lock: tokio::sync::Mutex::new(()),
+            geoip_resolver: geoip::GeoIpResolver::load_default(),
+            pending_pushes: Mutex::new(std::collections::HashMap::new()),
+            rollback_window_secs: 60,
+            key_dir_override: None,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let app = build_app(state);
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let no_redir_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. /api/health returns 200 OK with strict version/status only, no-store, no auth required
+        let health = no_redir_client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(
+            health.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let health_json: serde_json::Value = health.json().await.unwrap();
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(health_json.as_object().unwrap().len(), 2);
+
+        // 2. Unauthenticated /api/snapshot, /app.js, and unknown paths return 401; / redirects 302 to /login
+        assert_eq!(
+            no_redir_client
+                .get(format!("{base}/api/snapshot"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            no_redir_client
+                .get(format!("{base}/app.js"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            no_redir_client
+                .get(format!("{base}/nonexistent-route-probe"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let root_redir = no_redir_client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(root_redir.status(), StatusCode::FOUND);
+        assert_eq!(
+            root_redir.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+
+        // 3. /login, /theme.js, /app.css are public and /login carries strict script-src 'self' CSP
+        let login_page = no_redir_client
+            .get(format!("{base}/login"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_page.status(), StatusCode::OK);
+        let login_csp = login_page
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(login_csp.contains("script-src 'self';"), "csp: {login_csp}");
+        assert!(!login_csp.contains("script-src 'self' 'unsafe-inline'"));
+        let login_html = login_page.text().await.unwrap();
+        assert!(login_html.contains("action=\"/api/auth/login\""));
+        assert_eq!(
+            no_redir_client
+                .get(format!("{base}/theme.js"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            no_redir_client
+                .get(format!("{base}/app.css"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 4. Bearer token unlocks /api/snapshot and gated /app.js (with private, no-cache)
+        let bearer_snap = no_redir_client
+            .get(format!("{base}/api/snapshot"))
+            .header(header::AUTHORIZATION, format!("Bearer {auth_secret}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bearer_snap.status(), StatusCode::OK);
+        let app_js_resp = no_redir_client
+            .get(format!("{base}/app.js"))
+            .header(header::AUTHORIZATION, format!("Bearer {auth_secret}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(app_js_resp.status(), StatusCode::OK);
+        assert_eq!(
+            app_js_resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+
+        // 5. Trusted proxy header unlocks /api/snapshot
+        let proxy_snap = no_redir_client
+            .get(format!("{base}/api/snapshot"))
+            .header("Tailscale-User-Login", "josh@example.ts.net")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxy_snap.status(), StatusCode::OK);
+
+        // 6. Form login sets HttpOnly SameSite=Strict cookie; wrong password redirects with error=invalid
+        let bad_login = no_redir_client
+            .post(format!("{base}/api/auth/login"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("token=wrong-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            bad_login.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/login?error=invalid")
+        );
+
+        let good_login = no_redir_client
+            .post(format!("{base}/api/auth/login"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(format!("token={auth_secret}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(good_login.status(), StatusCode::SEE_OTHER);
+        let set_cookie = good_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie missing")
+            .to_string();
+        assert!(set_cookie.contains("gateview_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Cookie authenticates console + API
+        let authed_index = no_redir_client
+            .get(format!("{base}/"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed_index.status(), StatusCode::OK);
+        let index_html = authed_index.text().await.unwrap();
+        assert!(index_html.contains("name=\"gateview-auth\" content=\"token+proxy\""));
+
+        // 7. Git-Ops HTTP routes enforce CSRF, block traversal, commit sanitized files, and stay idempotent
+        let no_csrf_put = no_redir_client
+            .put(format!("{base}/api/gitops/config"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&serde_json::json!({
+                "enabled": true,
+                "repo_subdir": "ops",
+                "author_name": "Gateview",
+                "author_email": "gv@localhost",
+                "branch": "main",
+                "auto_commit_on_drift": true,
+                "auto_push": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf_put.status(), StatusCode::FORBIDDEN);
+
+        let traversal_put = no_redir_client
+            .put(format!("{base}/api/gitops/config"))
+            .header(header::COOKIE, &cookie_pair)
+            .header("X-Gateview-Token", &csrf_token)
+            .json(&serde_json::json!({
+                "enabled": true,
+                "repo_subdir": "../escape",
+                "author_name": "Gateview",
+                "author_email": "gv@localhost",
+                "branch": "main",
+                "auto_commit_on_drift": true,
+                "auto_push": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(traversal_put.status(), StatusCode::BAD_REQUEST);
+
+        let valid_put = no_redir_client
+            .put(format!("{base}/api/gitops/config"))
+            .header(header::COOKIE, &cookie_pair)
+            .header("X-Gateview-Token", &csrf_token)
+            .json(&serde_json::json!({
+                "enabled": true,
+                "repo_subdir": "ops-repo",
+                "author_name": "Gateview Ops",
+                "author_email": "ops@gateview.local",
+                "branch": "main",
+                "auto_commit_on_drift": true,
+                "auto_push": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(valid_put.status(), StatusCode::OK);
+
+        let no_csrf_run = no_redir_client
+            .post(format!("{base}/api/gitops/run"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf_run.status(), StatusCode::FORBIDDEN);
+
+        let run1 = no_redir_client
+            .post(format!("{base}/api/gitops/run"))
+            .header(header::COOKIE, &cookie_pair)
+            .header("X-Gateview-Token", &csrf_token)
+            .json(&serde_json::json!({"reason": "milestone 4b test"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(run1.status(), StatusCode::OK);
+        let run1_json: serde_json::Value = run1.json().await.unwrap();
+        assert_eq!(run1_json["result"]["committed"], true);
+        let sha1 = run1_json["result"]["commit_sha"].as_str().unwrap().to_string();
+        assert_eq!(sha1.len(), 40);
+
+        let sanitized_file = gitops_root
+            .join("ops-repo")
+            .join("homelab")
+            .join("gateview-lab")
+            .join("config-sanitized.xml");
+        let sanitized_xml = std::fs::read_to_string(&sanitized_file).unwrap();
+        assert!(!sanitized_xml.contains("HTTP_TEST_SECRET_PW"));
+        assert!(!sanitized_xml.contains("HTTP_API_KEY"));
+        assert!(!sanitized_xml.contains("HTTP_API_SECRET"));
+
+        // Second run on unchanged snapshot is an idempotent no-op
+        let run2 = no_redir_client
+            .post(format!("{base}/api/gitops/run"))
+            .header(header::COOKIE, &cookie_pair)
+            .header("X-Gateview-Token", &csrf_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(run2.status(), StatusCode::OK);
+        let run2_json: serde_json::Value = run2.json().await.unwrap();
+        assert_eq!(run2_json["result"]["committed"], false);
+        assert_eq!(run2_json["result"]["commit_sha"].as_str(), Some(sha1.as_str()));
+
+        // 8. Logout enforces CSRF and clears cookie
+        assert_eq!(
+            no_redir_client
+                .post(format!("{base}/api/auth/logout"))
+                .header(header::COOKIE, &cookie_pair)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let logout = no_redir_client
+            .post(format!("{base}/api/auth/logout"))
+            .header(header::COOKIE, &cookie_pair)
+            .header("X-Gateview-Token", &csrf_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::OK);
+        let clear_cookie = logout
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(clear_cookie.contains("Max-Age=0"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&gitops_root);
     }
 }

@@ -6,6 +6,65 @@ use std::collections::HashMap;
 pub enum Platform {
     OpnSense,
     PfSense,
+    UniFi,
+    MikroTik,
+    EdgeOs,
+    Proxmox,
+    Nftables,
+    Tailscale,
+}
+
+impl Platform {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpnSense => "opnsense",
+            Self::PfSense => "pfsense",
+            Self::UniFi => "unifi",
+            Self::MikroTik => "mikrotik",
+            Self::EdgeOs => "edgeos",
+            Self::Proxmox => "proxmox",
+            Self::Nftables => "nftables",
+            Self::Tailscale => "tailscale",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::OpnSense => "OPNsense",
+            Self::PfSense => "pfSense",
+            Self::UniFi => "UniFi",
+            Self::MikroTik => "MikroTik",
+            Self::EdgeOs => "EdgeOS / VyOS",
+            Self::Proxmox => "Proxmox VE",
+            Self::Nftables => "Linux nftables / UFW",
+            Self::Tailscale => "Tailscale",
+        }
+    }
+
+    pub fn supports_xml_patch(&self) -> bool {
+        matches!(self, Self::OpnSense | Self::PfSense)
+    }
+
+    pub fn supports_live_push(&self) -> bool {
+        matches!(self, Self::OpnSense)
+    }
+
+    pub fn is_host_firewall(&self) -> bool {
+        matches!(self, Self::Proxmox | Self::Nftables)
+    }
+
+    pub fn has_perimeter_wan(&self) -> bool {
+        matches!(
+            self,
+            Self::OpnSense | Self::PfSense | Self::UniFi | Self::MikroTik | Self::EdgeOs
+        )
+    }
+
+    /// Only FreeBSD pf platforms (OPNsense / pfSense) hoist floating rules ahead of interface rules.
+    /// All other vendors evaluate rules strictly in sequential order.
+    pub fn uses_floating_first(&self) -> bool {
+        matches!(self, Self::OpnSense | Self::PfSense)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +172,8 @@ pub struct FirewallSnapshot {
     pub rules: Vec<FilterRule>,
     pub active_states: Option<u64>,
     pub state_limit: Option<u64>,
+    #[serde(default)]
+    pub hosts: Vec<crate::hosts::HostRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +345,16 @@ pub struct GraphEdge {
     pub rule_count: usize,
     pub packets: u64,
     pub bytes: u64,
+    #[serde(default)]
+    pub has_stats: bool,
+    #[serde(default)]
+    pub active_rules: usize,
+    #[serde(default)]
+    pub zero_hit_rules: usize,
+    #[serde(default)]
+    pub max_decay_days: Option<u32>,
+    #[serde(default)]
+    pub all_zero_hit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

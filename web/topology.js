@@ -50,6 +50,7 @@ const TOPO_STATE = {
   grouped: false,
   expandedTiers: new Set(),
   animateFlow: false,
+  trafficOverlay: false,
   locked: null,
   hover: null,
   selectedEdgeId: null,
@@ -146,6 +147,16 @@ function syncTopoToolbarUI() {
       ? 'Disabled by prefers-reduced-motion'
       : 'Animate focused paths only (zero idle CPU)';
   }
+  const trafBtn = document.getElementById('btnTopoTraffic');
+  if (trafBtn) {
+    trafBtn.classList.toggle('active', TOPO_STATE.trafficOverlay);
+    trafBtn.setAttribute('aria-pressed', TOPO_STATE.trafficOverlay ? 'true' : 'false');
+    trafBtn.textContent = TOPO_STATE.trafficOverlay ? 'Traffic / Decay: On' : 'Traffic / Decay';
+  }
+  const decayLegend = document.getElementById('topoDecayLegend');
+  if (decayLegend) {
+    decayLegend.classList.toggle('hidden', !TOPO_STATE.trafficOverlay);
+  }
 }
 
 function initTopoControls() {
@@ -170,6 +181,11 @@ function initTopoControls() {
   if (flowBtn && !flowBtn.dataset.bound) {
     flowBtn.dataset.bound = '1';
     flowBtn.addEventListener('click', () => setTopoAnimateFlow(!TOPO_STATE.animateFlow));
+  }
+  const trafBtn = document.getElementById('btnTopoTraffic');
+  if (trafBtn && !trafBtn.dataset.bound) {
+    trafBtn.dataset.bound = '1';
+    trafBtn.addEventListener('click', () => setTopoTrafficOverlay(!TOPO_STATE.trafficOverlay));
   }
 
   const svg = document.getElementById('topoSvg');
@@ -396,6 +412,12 @@ function toggleExpandAllTiers() {
 
 function setTopoAnimateFlow(enabled) {
   TOPO_STATE.animateFlow = !!enabled;
+  syncTopoToolbarUI();
+  if (window.BUNDLE) renderTopology(window.BUNDLE.graph);
+}
+
+function setTopoTrafficOverlay(enabled) {
+  TOPO_STATE.trafficOverlay = !!enabled;
   syncTopoToolbarUI();
   if (window.BUNDLE) renderTopology(window.BUNDLE.graph);
 }
@@ -640,6 +662,10 @@ function buildActiveGraph(g, grouped, expandedTiers) {
         rule_count: 0,
         packets: 0,
         bytes: 0,
+        has_stats: false,
+        active_rules: 0,
+        zero_hit_rules: 0,
+        max_decay_days: null,
         memberEdgeIds: [],
         aggregated: src.startsWith('tier:') || dst.startsWith('tier:'),
       });
@@ -649,6 +675,12 @@ function buildActiveGraph(g, grouped, expandedTiers) {
     acc.rule_count += e.rule_count || 0;
     acc.packets += e.packets || 0;
     acc.bytes += e.bytes || 0;
+    if (e.has_stats) acc.has_stats = true;
+    acc.active_rules += e.active_rules || 0;
+    acc.zero_hit_rules += e.zero_hit_rules || 0;
+    if (e.max_decay_days != null) {
+      acc.max_decay_days = acc.max_decay_days == null ? e.max_decay_days : Math.max(acc.max_decay_days, e.max_decay_days);
+    }
     acc.memberEdgeIds.push(e.id);
   });
 
@@ -662,6 +694,11 @@ function buildActiveGraph(g, grouped, expandedTiers) {
       rule_count: a.rule_count,
       packets: a.packets,
       bytes: a.bytes,
+      has_stats: a.has_stats,
+      active_rules: a.active_rules,
+      zero_hit_rules: a.zero_hit_rules,
+      max_decay_days: a.max_decay_days,
+      all_zero_hit: a.has_stats && a.rule_count > 0 && a.zero_hit_rules === a.rule_count && a.packets === 0,
       aggregated: a.aggregated,
       memberEdgeIds: a.memberEdgeIds,
     }))
@@ -1696,6 +1733,8 @@ function renderTopology(g) {
     blast,
     intraCounts: ag.intraCounts,
     animateFlow: TOPO_STATE.animateFlow && !isReducedMotion() && !document.hidden,
+    trafficOverlay: TOPO_STATE.trafficOverlay,
+    hasAnyStats: visibleEdges.some((e) => e.has_stats),
     culledPills: 0,
     shownPills: 0,
     totalCandidates: 0,
@@ -1721,6 +1760,9 @@ function renderTopology(g) {
     visibleViolations: visibleEdges.filter((e) => violationsMap.has(e.id)).length,
     shownPills: ctx.shownPills,
     culledPills: ctx.culledPills,
+    trafficOverlay: ctx.trafficOverlay,
+    hasAnyStats: ctx.hasAnyStats,
+    zeroHitEdges: visibleEdges.filter((e) => e.all_zero_hit).length,
   };
 
   svg.setAttribute('viewBox', `0 0 ${res.W} ${res.H}`);
@@ -1763,6 +1805,15 @@ function updateTopoStatusBanner(stats, view, blast) {
       parts.push(`Blast from ${blast.sourceId}: ${Math.max(0, blast.hops.size - 1)} reachable, ${uniqueStops.size} blocked`);
     } else {
       parts.push('Blast Radius: click any zone to simulate compromise');
+    }
+  }
+  if (stats.trafficOverlay) {
+    if (!stats.hasAnyStats) {
+      parts.push('Traffic/Decay: no live counters in snapshot (uniform width)');
+    } else if (stats.zeroHitEdges > 0) {
+      parts.push(`Traffic/Decay: ${stats.zeroHitEdges} zero-hit ghost ${stats.zeroHitEdges === 1 ? 'edge' : 'edges'}`);
+    } else {
+      parts.push('Traffic/Decay: log-weighted by live hits');
     }
   }
   if (stats.culledPills > 0) {
@@ -1903,10 +1954,26 @@ function renderNodeEdgeLayout(layout, ag, visibleEdges, ctx, baseW, baseH, tok) 
       color = tok.warn;
     }
 
-    const opacity = ctx.hasFocus
+    const isGhostZero = ctx.trafficOverlay && e.has_stats && e.all_zero_hit;
+    let opacity = ctx.hasFocus
       ? (focused ? 1.0 : 0.14)
       : (ctx.view === 'violations' || isInward ? 0.88 : 0.68);
-    const strokeW = focused ? Math.min(4.2, 2.4 + Math.log10((e.packets || 0) + 1)) : isInward ? 2 : 1.5;
+    if (isGhostZero) {
+      opacity = ctx.hasFocus ? (focused ? 0.72 : 0.12) : 0.38;
+    }
+
+    let strokeW;
+    if (ctx.trafficOverlay && e.has_stats) {
+      if (isGhostZero) {
+        strokeW = focused ? 2.1 : 1.5;
+      } else {
+        const vol = e.packets > 0 ? e.packets : e.bytes;
+        const scaled = 1.6 + Math.min(5.2, Math.log10((vol || 0) + 1) * 1.15);
+        strokeW = focused ? Math.max(2.6, scaled + 0.6) : scaled;
+      }
+    } else {
+      strokeW = focused ? Math.min(4.2, 2.4 + Math.log10((e.packets || 0) + 1)) : isInward ? 2 : 1.5;
+    }
 
     const k = [e.source, e.target].sort().join('::');
     const siblings = pairGroups[k] || [e];
@@ -1963,11 +2030,18 @@ function renderNodeEdgeLayout(layout, ag, visibleEdges, ctx, baseW, baseH, tok) 
       ly = (sp.y + 2 * my + tp.y) / 4;
     }
 
-    const dashAttr = (!isPass || isBlastStop) ? 'stroke-dasharray="5 4"' : (isBlastPartial ? 'stroke-dasharray="8 3"' : '');
+    const dashAttr = isGhostZero
+      ? 'stroke-dasharray="3 5"'
+      : (!isPass || isBlastStop)
+        ? 'stroke-dasharray="5 4"'
+        : (isBlastPartial ? 'stroke-dasharray="8 3"' : '');
     const mId = (isInward || isBlastReach) ? 'arr-inward' : (isPass && !isBlastStop) ? 'arr-pass' : 'arr-block';
     const marker = focused ? `marker-end="url(#${mId})"` : '';
-    const sw = Math.max(1.7, strokeW);
-    const titleExtra = viol ? ` [${viol.severity.toUpperCase()}: ${viol.reason}]` : isBlastStop ? ' [BLOCK BOUNDARY]' : isBlastPartial ? ' [PARTIAL ALLOW]' : '';
+    const sw = Math.max(1.5, strokeW);
+    const ghostNote = isGhostZero
+      ? ` [ZERO-HIT${e.max_decay_days != null ? ' · ' + e.max_decay_days + 'd decay' : ''}]`
+      : (ctx.trafficOverlay && e.has_stats ? ` [${e.packets} pkts / ${e.bytes} B]` : '');
+    const titleExtra = `${viol ? ` [${viol.severity.toUpperCase()}: ${viol.reason}]` : isBlastStop ? ' [BLOCK BOUNDARY]' : isBlastPartial ? ' [PARTIAL ALLOW]' : ''}${ghostNote}`;
 
     html += `<g class="topo-edge" data-edge-id="${escHtml(e.id)}" style="cursor:pointer">
       <path d="${d}" fill="none" stroke="transparent" stroke-width="14"/>
@@ -2872,6 +2946,20 @@ function renderTopoInspector(rawGraph, ag, edges, focusId, selEdgeId, ctx) {
         : [];
       const firstPort = e.ports[0] && /^\d+$/.test(e.ports[0]) ? parseInt(e.ports[0], 10) : 443;
       const viol = ctx.violationsMap.get(e.id);
+      const fmtHostInline = (spec) => {
+        const h = typeof window.lookupHost === 'function' ? window.lookupHost(spec) : null;
+        return h ? `${escHtml(spec)} <span class="host-badge">${escHtml(h.hostname)}</span>` : escHtml(spec);
+      };
+      const trafficCard = e.has_stats
+        ? `<div class="flow-row mono" style="font-size:11px;">
+            <div style="display:flex; justify-content:space-between; gap:6px; margin-bottom:3px;">
+              <strong>Traffic &amp; Decay</strong>
+              <span class="badge ${e.all_zero_hit ? 'b-medium' : 'b-pass'}">${e.all_zero_hit ? 'ZERO-HIT' : 'ACTIVE'}</span>
+            </div>
+            <div>Packets: <strong>${Number(e.packets || 0).toLocaleString()}</strong> · Bytes: <strong>${Number(e.bytes || 0).toLocaleString()}</strong></div>
+            <div class="text-muted">Active rules: ${escHtml(Number(e.active_rules || 0))} · Zero-hit rules: ${escHtml(Number(e.zero_hit_rules || 0))}${e.max_decay_days != null ? ` · Max decay: ${escHtml(Number(e.max_decay_days))}d` : ''}</div>
+          </div>`
+        : `<div class="flow-row text-muted" style="font-size:11px;">Traffic stats: <strong>Unknown</strong> (no live pf counters in this snapshot)</div>`;
       el.innerHTML = `
         ${sheetHeaderHtml('Flow Inspector', 'topoInspector')}
         <div class="insp-title">
@@ -2879,6 +2967,7 @@ function renderTopoInspector(rawGraph, ag, edges, focusId, selEdgeId, ctx) {
           <span class="badge b-${escHtml(e.action)}">${escHtml(e.action)}</span>
         </div>
         ${viol ? `<div class="flow-row"><span class="badge b-${viol.severity === 'critical' ? 'block' : 'reject'}">${escHtml(viol.severity)}</span> ${escHtml(viol.reason)}</div>` : ''}
+        ${trafficCard}
         <div class="text-muted" style="font-size:11.5px;">Ports: ${(e.ports || []).map((p) => `<span class="chip">${escHtml(p)}</span>`).join('') || '<span class="chip">any</span>'}</div>
         ${e.aggregated
           ? `<div class="text-secondary" style="font-size:12px;">Aggregated tier flow (${e.memberEdgeIds?.length || 1} zone pairs, ${e.rule_count} rules). Expand either tier to inspect individual backing rules.</div>`
@@ -2891,7 +2980,7 @@ function renderTopoInspector(rawGraph, ag, edges, focusId, selEdgeId, ctx) {
                      <span class="mono" style="font-weight:600;">#${escHtml(r.order)} ${r.floating ? '(FLT)' : escHtml(r.interface)}</span>
                      <span class="badge b-${escHtml(r.action)}">${escHtml(r.action)}</span>
                    </div>
-                   <div class="mono text-accent" style="font-size:11px;">${escHtml(r.src)} → ${escHtml(r.dst)}${r.dst_port ? ':' + escHtml(r.dst_port) : ''}</div>
+                   <div class="mono text-accent" style="font-size:11px;">${fmtHostInline(r.src)} → ${fmtHostInline(r.dst)}${r.dst_port ? ':' + escHtml(r.dst_port) : ''}</div>
                    <div class="text-muted" style="font-size:11px; margin-top:2px;">${escHtml(r.description || '-')}</div>
                  </button>`).join('') || '<div class="text-muted" style="font-size:12px;">No direct rules matched.</div>'}
              </div>`}`;
@@ -2985,6 +3074,16 @@ function renderTopoInspector(rawGraph, ag, edges, focusId, selEdgeId, ctx) {
         }).join('')
       : '<div class="text-muted" style="font-size:12px; margin-bottom:8px;">None</div>';
 
+  const zoneHosts = (node?.cidr && typeof window.hostsForCidr === 'function')
+    ? window.hostsForCidr(node.cidr)
+    : [];
+  const hostsSec = zoneHosts.length
+    ? `<div><h3 class="insp-sec">Resolved Hosts (${zoneHosts.length})</h3>${zoneHosts
+        .slice(0, 12)
+        .map((h) => `<div class="flow-row mono" style="display:flex; justify-content:space-between; gap:6px; font-size:11px;"><span><strong>${escHtml(h.hostname)}</strong>${h.domain ? `<span class="text-muted">.${escHtml(h.domain)}</span>` : ''}</span><span class="text-accent">${escHtml(h.ip)}</span></div>`)
+        .join('')}${zoneHosts.length > 12 ? `<div class="text-muted" style="font-size:11px;">+${zoneHosts.length - 12} more in Host Directory</div>` : ''}</div>`
+    : '';
+
   el.innerHTML = `
     ${sheetHeaderHtml('Zone Inspector', 'topoInspector')}
     <div class="insp-title">
@@ -2993,6 +3092,7 @@ function renderTopoInspector(rawGraph, ag, edges, focusId, selEdgeId, ctx) {
     </div>
     <div class="mono text-muted" style="font-size:11.5px;">${escHtml(node?.cidr || node?.device || '')} · ${node?.rule_count || 0} rules</div>
     ${labelNote}
+    ${hostsSec}
     <div><h3 class="insp-sec">Outbound Flows (${outEdges.length})</h3>${fmtRows(outEdges, 'out')}</div>
     <div><h3 class="insp-sec">Inbound Flows (${inEdges.length})</h3>${fmtRows(inEdges, 'in')}</div>
     ${focusId !== 'any' && !focusId.startsWith('tier:') ? `<button type="button" class="btn btn-primary" data-filter-node="${escHtml(focusId)}">Inspect ${escHtml(node?.label || focusId)} Rules</button>` : ''}`;
@@ -3006,3 +3106,4 @@ window.setTopoGrouped = setTopoGrouped;
 window.toggleTopoTier = toggleTopoTier;
 window.toggleExpandAllTiers = toggleExpandAllTiers;
 window.setTopoAnimateFlow = setTopoAnimateFlow;
+window.setTopoTrafficOverlay = setTopoTrafficOverlay;

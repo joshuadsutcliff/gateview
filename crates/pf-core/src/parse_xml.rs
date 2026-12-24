@@ -10,6 +10,10 @@ pub enum ParseError {
     Xml(String),
     #[error("Unsupported or empty firewall config XML")]
     UnsupportedRoot,
+    #[error("{format} parse error: {detail}")]
+    InvalidFormat { format: &'static str, detail: String },
+    #[error("Unsupported or unrecognized firewall config format: {0}")]
+    UnsupportedFormat(String),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -124,6 +128,10 @@ pub fn parse_config_xml(xml: &str, source_label: &str, captured_at: &str) -> Res
         .child("system")
         .and_then(|s| s.child_text("hostname"))
         .unwrap_or_else(|| "firewall".to_string());
+    let system_domain = root
+        .child("system")
+        .and_then(|s| s.child_text("domain"))
+        .unwrap_or_default();
 
     // Parse VLAN map: vlanif -> tag
     let mut vlan_tags: HashMap<String, u16> = HashMap::new();
@@ -366,6 +374,98 @@ pub fn parse_config_xml(xml: &str, source_label: &str, captured_at: &str) -> Res
         }
     }
 
+    // Parse static DHCP mappings (<dhcpd>/*/staticmap) and Unbound host overrides (<unbound>/hosts + OPNsense MVC unboundplus)
+    let mut raw_hosts: Vec<crate::hosts::HostRecord> = Vec::new();
+    if let Some(dhcpd) = root.child("dhcpd") {
+        for iface_node in &dhcpd.children {
+            let iface_domain = iface_node
+                .child_text("domain")
+                .unwrap_or_else(|| system_domain.clone());
+            for sm in iface_node.children_named("staticmap") {
+                let Some(ip) = sm.child_text("ipaddr") else {
+                    continue;
+                };
+                let Some(host) = sm.child_text("hostname") else {
+                    continue;
+                };
+                let domain = sm.child_text("domain").unwrap_or_else(|| iface_domain.clone());
+                let mac = sm.child_text("mac");
+                let notes = sm.child_text("descr").unwrap_or_default();
+                if let Ok(rec) = crate::hosts::validate_host_record(crate::hosts::HostRecord {
+                    ip,
+                    hostname: host,
+                    domain,
+                    source: crate::hosts::HostSource::XmlDhcp,
+                    mac,
+                    notes,
+                }) {
+                    raw_hosts.push(rec);
+                }
+            }
+        }
+    }
+    if let Some(unbound) = root.child("unbound") {
+        for h in unbound.children_named("hosts") {
+            let Some(ip) = h.child_text("ip") else {
+                continue;
+            };
+            let Some(host) = h.child_text("host") else {
+                continue;
+            };
+            let domain = h.child_text("domain").unwrap_or_else(|| system_domain.clone());
+            let notes = h.child_text("descr").unwrap_or_default();
+            if let Ok(rec) = crate::hosts::validate_host_record(crate::hosts::HostRecord {
+                ip,
+                hostname: host,
+                domain,
+                source: crate::hosts::HostSource::XmlUnbound,
+                mac: None,
+                notes,
+            }) {
+                raw_hosts.push(rec);
+            }
+        }
+    }
+    if let Some(mvc_unbound_hosts) = root
+        .child("OPNsense")
+        .and_then(|o| o.child("unboundplus"))
+        .and_then(|u| u.child("hosts"))
+    {
+        for h in mvc_unbound_hosts.children_named("host") {
+            if h.child_text("enabled").as_deref() == Some("0") {
+                continue;
+            }
+            if let Some(rr) = h.child_text("rr")
+                && !rr.eq_ignore_ascii_case("A")
+                && !rr.eq_ignore_ascii_case("AAAA")
+            {
+                continue;
+            }
+            let Some(ip) = h.child_text("server").or_else(|| h.child_text("ip")) else {
+                continue;
+            };
+            let Some(host) = h.child_text("hostname").or_else(|| h.child_text("host")) else {
+                continue;
+            };
+            let domain = h.child_text("domain").unwrap_or_else(|| system_domain.clone());
+            let notes = h
+                .child_text("description")
+                .or_else(|| h.child_text("descr"))
+                .unwrap_or_default();
+            if let Ok(rec) = crate::hosts::validate_host_record(crate::hosts::HostRecord {
+                ip,
+                hostname: host,
+                domain,
+                source: crate::hosts::HostSource::XmlUnbound,
+                mac: None,
+                notes,
+            }) {
+                raw_hosts.push(rec);
+            }
+        }
+    }
+    let hosts = crate::hosts::HostDirectory::from_records(raw_hosts).records;
+
     Ok(FirewallSnapshot {
         platform,
         source: source_label.to_string(),
@@ -377,6 +477,7 @@ pub fn parse_config_xml(xml: &str, source_label: &str, captured_at: &str) -> Res
         rules,
         active_states: None,
         state_limit: None,
+        hosts,
     })
 }
 

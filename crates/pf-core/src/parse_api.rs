@@ -181,7 +181,69 @@ pub fn parse_opnsense_api(
         rules,
         active_states,
         state_limit,
+        hosts: Vec::new(),
     }
+}
+
+/// Parses optional OPNsense live DHCP leases and Unbound host overrides into normalized `HostRecord`s.
+pub fn parse_opnsense_api_hosts(
+    dhcp_json: Option<&Value>,
+    unbound_json: Option<&Value>,
+) -> Vec<crate::hosts::HostRecord> {
+    let mut raw = Vec::new();
+    if let Some(rows) = dhcp_json.and_then(|v| v.get("rows")).and_then(Value::as_array) {
+        for row in rows {
+            let ip = str_field(row, "address");
+            let ip = if ip.is_empty() { str_field(row, "ip") } else { ip };
+            let hostname = str_field(row, "hostname");
+            if ip.is_empty() || hostname.is_empty() {
+                continue;
+            }
+            let mac = opt_non_empty(str_field(row, "mac")).or_else(|| opt_non_empty(str_field(row, "hwaddr")));
+            let notes = str_field(row, "descr");
+            let (h, d) = crate::hosts::split_host_and_domain(&hostname);
+            if let Ok(rec) = crate::hosts::validate_host_record(crate::hosts::HostRecord {
+                ip,
+                hostname: h,
+                domain: d,
+                source: crate::hosts::HostSource::OpnsenseApi,
+                mac,
+                notes,
+            }) {
+                raw.push(rec);
+            }
+        }
+    }
+    if let Some(rows) = unbound_json.and_then(|v| v.get("rows")).and_then(Value::as_array) {
+        for row in rows {
+            if str_field(row, "enabled") == "0" {
+                continue;
+            }
+            let rr = str_field(row, "rr");
+            if !rr.is_empty() && !rr.eq_ignore_ascii_case("A") && !rr.eq_ignore_ascii_case("AAAA") {
+                continue;
+            }
+            let ip = str_field(row, "server");
+            let ip = if ip.is_empty() { str_field(row, "ip") } else { ip };
+            let hostname = str_field(row, "hostname");
+            let domain = str_field(row, "domain");
+            let notes = str_field(row, "description");
+            if ip.is_empty() || hostname.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = crate::hosts::validate_host_record(crate::hosts::HostRecord {
+                ip,
+                hostname,
+                domain,
+                source: crate::hosts::HostSource::OpnsenseApi,
+                mac: None,
+                notes,
+            }) {
+                raw.push(rec);
+            }
+        }
+    }
+    crate::hosts::HostDirectory::from_records(raw).records
 }
 
 fn str_field(v: &Value, key: &str) -> String {

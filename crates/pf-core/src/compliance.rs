@@ -17,35 +17,52 @@ pub fn run_compliance_checks(
         .filter(|r| !r.automatic && r.enabled)
         .collect();
 
+    let external_ifaces = crate::exposure::detect_external_interfaces(snap);
+
     match profile {
         ComplianceProfile::Standard => {}
         ComplianceProfile::CyberInsurance => {
-            check_wan_risky_ports(snap, &user_rules, &[22, 23, 445, 3389], "CI_WAN_HIGH_RISK_PORT", Severity::Critical, findings);
-            check_untrusted_isolation(snap, &user_rules, findings);
+            if snap.platform.has_perimeter_wan() {
+                check_wan_risky_ports(snap, &user_rules, &external_ifaces, &[22, 23, 445, 3389], "CI_WAN_HIGH_RISK_PORT", Severity::Critical, findings);
+                check_untrusted_isolation(snap, &user_rules, findings);
+            }
             check_block_logging(&user_rules, "CI_BLOCK_NO_LOG", Severity::Medium, findings);
         }
         ComplianceProfile::Cis => {
             check_block_logging(&user_rules, "CIS_BLOCK_NO_LOG", Severity::Medium, findings);
-            check_wan_risky_ports(snap, &user_rules, &[22, 23, 445, 3389], "CIS_WAN_MGMT_EXPOSED", Severity::High, findings);
+            if snap.platform.has_perimeter_wan() {
+                check_wan_risky_ports(snap, &user_rules, &external_ifaces, &[22, 23, 445, 3389], "CIS_WAN_MGMT_EXPOSED", Severity::High, findings);
+            }
         }
         ComplianceProfile::PciDss => {
-            check_wan_risky_ports(snap, &user_rules, &[21, 23, 80], "PCI_WAN_CLEARTEXT_PORT", Severity::High, findings);
-            check_pci_internal_any_dest(&user_rules, findings);
-            check_wan_logging(&user_rules, findings);
+            if snap.platform.has_perimeter_wan() {
+                check_wan_risky_ports(snap, &user_rules, &external_ifaces, &[21, 23, 80], "PCI_WAN_CLEARTEXT_PORT", Severity::High, findings);
+                check_wan_logging(&user_rules, &external_ifaces, findings);
+            }
+            check_pci_internal_any_dest(&user_rules, &external_ifaces, findings);
         }
     }
+}
+
+fn is_external_rule_iface(iface: &str, external_ifaces: &[String]) -> bool {
+    iface.split(',').any(|p| {
+        external_ifaces
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(p.trim()))
+    })
 }
 
 fn check_wan_risky_ports(
     snap: &FirewallSnapshot,
     rules: &[&FilterRule],
+    external_ifaces: &[String],
     risky_ports: &[u16],
     code: &str,
     severity: Severity,
     findings: &mut Vec<AuditFinding>,
 ) {
     for r in rules {
-        if r.action != RuleAction::Pass || !r.interface.eq_ignore_ascii_case("wan") {
+        if r.action != RuleAction::Pass || !is_external_rule_iface(&r.interface, external_ifaces) {
             continue;
         }
         let ranges = resolve_ports(r.dst_port.as_deref(), snap);
@@ -162,10 +179,14 @@ fn check_block_logging(
     }
 }
 
-fn check_pci_internal_any_dest(rules: &[&FilterRule], findings: &mut Vec<AuditFinding>) {
+fn check_pci_internal_any_dest(
+    rules: &[&FilterRule],
+    external_ifaces: &[String],
+    findings: &mut Vec<AuditFinding>,
+) {
     for r in rules {
         if r.action == RuleAction::Pass
-            && !r.interface.eq_ignore_ascii_case("wan")
+            && !is_external_rule_iface(&r.interface, external_ifaces)
             && r.dst.eq_ignore_ascii_case("any")
             && r.dst_port.is_none()
         {
@@ -184,9 +205,13 @@ fn check_pci_internal_any_dest(rules: &[&FilterRule], findings: &mut Vec<AuditFi
     }
 }
 
-fn check_wan_logging(rules: &[&FilterRule], findings: &mut Vec<AuditFinding>) {
+fn check_wan_logging(
+    rules: &[&FilterRule],
+    external_ifaces: &[String],
+    findings: &mut Vec<AuditFinding>,
+) {
     for r in rules {
-        if r.interface.eq_ignore_ascii_case("wan") && !r.log {
+        if is_external_rule_iface(&r.interface, external_ifaces) && !r.log {
             findings.push(mk_finding(
                 "PCI_WAN_NO_LOG",
                 Severity::Medium,

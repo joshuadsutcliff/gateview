@@ -21,7 +21,26 @@ let PENDING_XML_DOWNLOAD = null;
 let WHATIF_ACTIVE = false;
 let WHATIF_RULES = null;
 let WHATIF_DELTA = null;
+let WHATIF_EXTRA_ALIASES = {};
+let WHATIF_CONSOLIDATION_NOTE = '';
+let WHATIF_DRAFT_SEQ = 0;
+let PUSH_AUDIT_LIST = [];
+let STAGED_PUSH_RESP = null;
+let PUSH_PLAN_SEQ = 0;
+let WHATIF_EVAL_SEQ = 0;
+let SNAP_SELECT_SEQ = 0;
+let UPLOAD_IN_FLIGHT = false;
+let PUSH_APPLY_IN_FLIGHT = false;
+let ACTIVE_ROLLBACK = null;
+let ROLLBACK_TICK_TIMER = null;
+let ROLLBACK_PROBE_TIMER = null;
 let PRUNE_ONLY = false;
+let DECAY_FILTER = 'all';
+let EXPOSURE_OPEN = false;
+let EXPOSURE_TIER_FILTER = 'all';
+let HOST_MAP = new Map();
+let PERSISTED_HOST_IPS = new Set();
+let ACTIVITY_MAP = new Map();
 let SIM_INITIALIZED = false;
 let GEO_LOADED_ONCE = false;
 let LAST_FOCUS_BY_DIALOG = new WeakMap();
@@ -47,7 +66,14 @@ async function apiFetch(url, options = {}, timeoutMs = 15000) {
       opts.signal = ctrl.signal;
     }
   }
-  return fetch(url, opts);
+  const res = await fetch(url, opts);
+  if (res.status === 401 && !String(url).includes('/api/auth/login')) {
+    const authMeta = document.querySelector('meta[name="gateview-auth"]')?.getAttribute('content') || '';
+    if (authMeta.includes('token') && window.location.pathname !== '/login') {
+      window.location.assign('/login');
+    }
+  }
+  return res;
 }
 window.apiFetch = apiFetch;
 
@@ -284,9 +310,11 @@ window.markSimInitialized = function () { SIM_INITIALIZED = true; };
 function openModal(id) {
   const dlg = document.getElementById(id);
   if (!dlg) return;
-  const active = document.activeElement;
-  if (active && active !== document.body && active.isConnected) {
-    LAST_FOCUS_BY_DIALOG.set(dlg, active);
+  if (!dlg.open) {
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) {
+      LAST_FOCUS_BY_DIALOG.set(dlg, active);
+    }
   }
   if (id === 'connectDialog') clearConnectCredentials();
   if (!dlg.open) dlg.showModal();
@@ -341,11 +369,35 @@ function focusAcceptRiskFallback() {
 
 function bindDialogs() {
   document.querySelectorAll('dialog.app-dialog').forEach((dlg) => {
+    let mouseDownOnBackdrop = false;
+    dlg.addEventListener('mousedown', (ev) => {
+      mouseDownOnBackdrop = ev.target === dlg;
+    });
     dlg.addEventListener('click', (ev) => {
-      if (ev.target === dlg) dlg.close();
+      if (ev.target === dlg && mouseDownOnBackdrop) {
+        if (dlg.id === 'stagedPushDialog' && ACTIVE_ROLLBACK && !ACTIVE_ROLLBACK.finished) {
+          return;
+        }
+        if (dlg.querySelector('form')) {
+          return;
+        }
+        dlg.close();
+      }
+      mouseDownOnBackdrop = false;
+    });
+    dlg.addEventListener('cancel', (ev) => {
+      if (dlg.id === 'stagedPushDialog' && ACTIVE_ROLLBACK && !ACTIVE_ROLLBACK.finished) {
+        ev.preventDefault();
+        showToast('Confirm or wait for the rollback window before closing.', 'warn', 3000);
+      }
     });
     dlg.addEventListener('close', () => {
       if (dlg.id === 'connectDialog') clearConnectCredentials();
+      if (dlg.id === 'xmlWarnDialog') PENDING_XML_DOWNLOAD = null;
+      if (dlg.id === 'stagedPushDialog') {
+        if (ACTIVE_ROLLBACK) ACTIVE_ROLLBACK.finished = true;
+        stopRollbackTimers();
+      }
       if (typeof window.disarmHoldButtons === 'function') window.disarmHoldButtons(dlg);
       const prev = LAST_FOCUS_BY_DIALOG.get(dlg);
       if (prev && prev !== document.body && prev.isConnected && typeof prev.focus === 'function') {
@@ -424,7 +476,9 @@ function triggerHoldAction(btn) {
   if (act === 'delete-snap' && id) deleteSnap(Number(id), btn);
   else if (act === 'delete-target' && id) deleteTargetNow(Number(id), btn);
   else if (act === 'revoke-acceptance' && id) revokeAcceptance(Number(id), btn);
+  else if (act === 'delete-assertion' && id) deleteAssertionNow(id, btn);
   else if (act === 'geo-push-exec') executeGeoIpPush();
+  else if (act === 'whatif-push-exec') executeStagedPush();
 }
 
 function initHoldConfirmDelegation() {
@@ -628,23 +682,127 @@ function expandAliasValues(name, visited = new Set()) {
   return out;
 }
 
+function normalizeHostIp(raw) {
+  if (!raw) return '';
+  return String(raw).trim().replace(/\/(32|128)$/i, '').toLowerCase();
+}
+
+function hostDisplayName(h) {
+  if (!h) return '';
+  const name = String(h.hostname || '').trim();
+  const dom = String(h.domain || '').trim().replace(/^\.+/, '');
+  if (!dom || name.includes('.')) return name;
+  return `${name}.${dom}`;
+}
+
+function rebuildHostIndex() {
+  HOST_MAP = new Map();
+  const list = BUNDLE?.hosts || [];
+  list.forEach((h) => {
+    const k = normalizeHostIp(h.ip);
+    if (k) {
+      HOST_MAP.set(k, Object.assign({}, h, { display: hostDisplayName(h) }));
+    }
+  });
+  PERSISTED_HOST_IPS = new Set((BUNDLE?.persisted_host_ips || []).map(normalizeHostIp));
+  const badge = document.getElementById('hostsBtnBadge');
+  if (badge) badge.textContent = String(list.length);
+  populateHostDatalist();
+  syncSimHostHints();
+}
+
+function lookupHost(raw) {
+  const k = normalizeHostIp(raw);
+  if (!k) return null;
+  return HOST_MAP.get(k) || null;
+}
+window.lookupHost = lookupHost;
+
+function ipv4ToInt(ip) {
+  const parts = String(ip || '').trim().split('.');
+  if (parts.length !== 4) return null;
+  let val = 0;
+  for (let i = 0; i < 4; i++) {
+    if (!/^\d+$/.test(parts[i])) return null;
+    const n = Number(parts[i]);
+    if (n < 0 || n > 255) return null;
+    val = (val * 256) + n;
+  }
+  return val >>> 0;
+}
+
+function hostsForCidr(cidr) {
+  if (!cidr || !String(cidr).includes('/')) return [];
+  const [netStr, prefixStr] = String(cidr).split('/');
+  const netInt = ipv4ToInt(netStr);
+  const prefix = Number(prefixStr);
+  if (netInt === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return [];
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  const network = (netInt & mask) >>> 0;
+  const out = [];
+  for (const h of HOST_MAP.values()) {
+    const hi = ipv4ToInt(h.ip);
+    if (hi !== null && ((hi & mask) >>> 0) === network) {
+      out.push(h);
+    }
+  }
+  return out.sort((a, b) => a.hostname.localeCompare(b.hostname));
+}
+window.hostsForCidr = hostsForCidr;
+
+function populateHostDatalist() {
+  const dl = document.getElementById('hostIpDatalist');
+  if (!dl) return;
+  const list = [...HOST_MAP.values()].sort((a, b) => a.hostname.localeCompare(b.hostname));
+  dl.innerHTML = list
+    .map((h) => `<option value="${escHtml(h.ip)}">${escHtml(h.display)} (${escHtml(h.source)})</option>`)
+    .join('');
+}
+
+function syncSimHostHints() {
+  const pairs = [
+    ['simSrc', 'simSrcHostHint'],
+    ['simDst', 'simDstHostHint'],
+  ];
+  pairs.forEach(([inId, hintId]) => {
+    const inp = document.getElementById(inId);
+    const hint = document.getElementById(hintId);
+    if (!inp || !hint) return;
+    const h = lookupHost(inp.value);
+    hint.textContent = h ? `Resolved: ${h.display} (${h.source})` : '';
+  });
+}
+
+function rebuildActivityIndex() {
+  ACTIVITY_MAP = new Map();
+  (BUNDLE?.rule_activity || []).forEach((a) => {
+    ACTIVITY_MAP.set(a.rule_id, a);
+  });
+}
+
 function renderEndpointCell(val, negated = false) {
   const pre = negated ? '!' : '';
-  if (BUNDLE && Object.keys(BUNDLE.snapshot.aliases).some((k) => k.toLowerCase() === val.toLowerCase())) {
+  const allAliases = Object.assign({}, BUNDLE?.snapshot?.aliases || {}, WHATIF_ACTIVE ? WHATIF_EXTRA_ALIASES : {});
+  if (BUNDLE && Object.keys(allAliases).some((k) => k.toLowerCase() === val.toLowerCase())) {
     return `${pre}<button type="button" class="alias-pill" data-alias-name="${escHtml(val)}">${escHtml(val)}</button>`;
   }
   const z = zoneObj(val);
   if (z) return `${pre}<span title="${escHtml(z.cidr || z.device)}">${escHtml(z.name)}</span>`;
+  const h = lookupHost(val);
+  if (h) {
+    return `${pre}<span title="${escHtml(h.display)} (${escHtml(h.source)})">${escHtml(val)}</span><span class="host-badge" title="${escHtml(h.display)}${h.mac ? ' · ' + escHtml(h.mac) : ''}">${escHtml(h.hostname)}</span>`;
+  }
   return `${pre}${escHtml(val)}`;
 }
 
 function openAliasPopover(name, ev) {
   if (ev) ev.stopPropagation();
   if (!BUNDLE) return;
-  const key = Object.keys(BUNDLE.snapshot.aliases).find((k) => k.toLowerCase() === name.toLowerCase());
+  const allAliases = Object.assign({}, BUNDLE.snapshot.aliases || {}, WHATIF_ACTIVE ? WHATIF_EXTRA_ALIASES : {});
+  const key = Object.keys(allAliases).find((k) => k.toLowerCase() === name.toLowerCase());
   if (!key) return;
-  const a = BUNDLE.snapshot.aliases[key];
-  const resolved = expandAliasValues(key);
+  const a = allAliases[key];
+  const resolved = WHATIF_EXTRA_ALIASES[key] ? a.values : expandAliasValues(key);
   const html = `
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:8px;">
       <strong style="font-weight:600;">${escHtml(a.name)} <span class="chip">${escHtml(a.alias_type)}</span></strong>
@@ -694,7 +852,9 @@ function setComplianceProfile(prof) {
   } catch (e) {
     void e;
   }
-  loadCurrent();
+  loadCurrent().then(() => {
+    if (WHATIF_ACTIVE && WHATIF_RULES) evalWhatIf();
+  });
 }
 
 async function loadCurrent() {
@@ -707,6 +867,15 @@ async function loadCurrent() {
 
   try {
     const res = await apiFetch(`/api/snapshot?profile=${encodeURIComponent(COMPLIANCE_PROFILE)}`, {}, 15000);
+    if (res.status === 401) {
+      const authMeta = document.querySelector('meta[name="gateview-auth"]')?.getAttribute('content') || '';
+      if (authMeta.includes('token')) {
+        window.location.assign('/login');
+        return;
+      }
+      setAppError('Authentication required (HTTP 401).');
+      return;
+    }
     if (!res.ok) {
       setAppError(`Failed to load active snapshot (HTTP ${res.status}): ${await res.text()}`);
       return;
@@ -716,17 +885,49 @@ async function loadCurrent() {
     renderAll();
     loadSnapshots();
     loadFleetTargets();
+    loadPushAudit();
+    loadGitOpsConfig();
   } catch (err) {
     setAppError(`Unable to load snapshot: ${err?.message || 'network timeout'}`);
   }
 }
 
+const PLATFORM_META = {
+  opnsense: { label: 'OPNsense', cls: 'plat-opnsense', xmlWrite: true, livePush: true },
+  pfsense: { label: 'pfSense', cls: 'plat-pfsense', xmlWrite: true, livePush: false },
+  unifi: { label: 'UniFi', cls: 'plat-unifi', xmlWrite: false, livePush: false },
+  mikrotik: { label: 'MikroTik', cls: 'plat-mikrotik', xmlWrite: false, livePush: false },
+  edgeos: { label: 'EdgeOS / VyOS', cls: 'plat-edgeos', xmlWrite: false, livePush: false },
+  proxmox: { label: 'Proxmox VE', cls: 'plat-proxmox', xmlWrite: false, livePush: false },
+  nftables: { label: 'nftables / UFW', cls: 'plat-nftables', xmlWrite: false, livePush: false },
+  tailscale: { label: 'Tailscale', cls: 'plat-tailscale', xmlWrite: false, livePush: false },
+};
+
+function getPlatformMeta(plat) {
+  const key = String(plat || '').toLowerCase();
+  return PLATFORM_META[key] || { label: (plat || 'UNKNOWN').toUpperCase(), cls: 'plat-generic', xmlWrite: false, livePush: false };
+}
+
 function renderAll() {
   window.BUNDLE = BUNDLE;
+  rebuildHostIndex();
+  rebuildActivityIndex();
   syncThemeButton();
   if (typeof renderGeoSourceState === 'function') renderGeoSourceState();
+  if (typeof renderGeoLogs === 'function' && window.GEO_STATE?.data) renderGeoLogs();
   const { snapshot: s, audit: a, matrix: m, graph: g } = BUNDLE;
-  document.getElementById('hdrMeta').textContent = `${s.hostname} · ${s.platform.toUpperCase()} · ${s.source}`;
+  const pMeta = getPlatformMeta(s.platform);
+  const platPill = document.getElementById('hdrPlatformPill');
+  if (platPill) {
+    platPill.textContent = pMeta.label;
+    platPill.className = `platform-pill ${pMeta.cls}`;
+    platPill.title = pMeta.livePush
+      ? `${pMeta.label} (XML write-back & live push supported)`
+      : pMeta.xmlWrite
+        ? `${pMeta.label} (XML write-back supported; live push OPNsense-only)`
+        : `${pMeta.label} (read-only analysis & in-memory What-If)`;
+  }
+  document.getElementById('hdrMeta').textContent = `${s.hostname} · ${pMeta.label} · ${s.source}`;
   document.getElementById('sampleDataTag')?.classList.toggle('hidden', !(s.source || '').startsWith('fixture:'));
   const hdrSel = document.getElementById('hdrSnapSelect');
   if (hdrSel && BUNDLE.snapshot_id) hdrSel.value = String(BUNDLE.snapshot_id);
@@ -764,6 +965,9 @@ function renderAll() {
   if (window.ACTIVE_TAB === 'sim' && !SIM_INITIALIZED) ensureInitialSim();
   renderRulesSummary(s);
   renderAudit(a);
+  renderAssertions();
+  renderConsolidations();
+  renderExposureBoard();
   renderRules();
 }
 
@@ -924,6 +1128,7 @@ function applySimPreset(p) {
   document.getElementById('simDst').value = p.dst;
   document.getElementById('simProto').value = p.proto;
   document.getElementById('simPort').value = p.port || '';
+  syncSimHostHints();
   runSim();
 }
 
@@ -935,6 +1140,7 @@ function prefillSimFromZones(srcZ, dstZ, port) {
   document.getElementById('simDst').value = sampleIpForZone(dstZ);
   document.getElementById('simProto').value = port === 53 ? 'udp' : 'tcp';
   document.getElementById('simPort').value = port || 443;
+  syncSimHostHints();
   runSim();
 }
 
@@ -954,6 +1160,7 @@ function prefillSimFromRule(ruleId) {
   document.getElementById('simDst').value = dstIp;
   document.getElementById('simProto').value = r.protocol === 'udp' || r.protocol === 'icmp' ? r.protocol : 'tcp';
   document.getElementById('simPort').value = port;
+  syncSimHostHints();
   runSim();
 }
 
@@ -961,12 +1168,30 @@ async function runSim() {
   const btn = document.getElementById('btnRunSim');
   const out = document.getElementById('simOutput');
   const portVal = document.getElementById('simPort').value.trim();
+  let dstPort = null;
+  if (portVal) {
+    if (!/^\d+$/.test(portVal)) {
+      out.innerHTML = '<div class="form-err" role="alert">Destination port must be a number between 1 and 65535.</div>';
+      return;
+    }
+    const parsedPort = Number(portVal);
+    if (parsedPort < 1 || parsedPort > 65535) {
+      out.innerHTML = '<div class="form-err" role="alert">Destination port must be between 1 and 65535.</div>';
+      return;
+    }
+    dstPort = parsedPort;
+  }
+  const proto = document.getElementById('simProto').value;
+  if (proto === 'icmp' && dstPort !== null) {
+    out.innerHTML = '<div class="form-err" role="alert">Destination port must be empty when protocol is ICMP.</div>';
+    return;
+  }
   const payload = {
     ingress_interface: document.getElementById('simIface').value,
     src_ip: document.getElementById('simSrc').value.trim(),
     dst_ip: document.getElementById('simDst').value.trim(),
-    protocol: document.getElementById('simProto').value,
-    dst_port: portVal ? parseInt(portVal, 10) : null,
+    protocol: proto,
+    dst_port: dstPort,
     src_port: null,
   };
   if (btn) btn.disabled = true;
@@ -1002,9 +1227,12 @@ function renderSimResult(d, payload) {
   const hitIface = matchedStep && !matchedStep.floating;
   const hitNat = !!d.nat_match;
 
+  const srcHost = lookupHost(payload.src_ip);
+  const dstHost = lookupHost(payload.dst_ip);
+  const natHost = hitNat ? lookupHost(d.nat_match.rewritten_dst) : null;
   const stages = [
-    { lbl: zoneShort(payload.ingress_interface), sub: payload.src_ip, active: true, color: tok.cobalt },
-    { lbl: 'NAT / RDR', sub: hitNat ? `→ ${d.nat_match.rewritten_dst}` : 'No rewrite', active: hitNat, color: tok.vpn },
+    { lbl: zoneShort(payload.ingress_interface), sub: srcHost ? `${srcHost.hostname} (${payload.src_ip})` : payload.src_ip, active: true, color: tok.cobalt },
+    { lbl: 'NAT / RDR', sub: hitNat ? `→ ${natHost ? natHost.hostname : d.nat_match.rewritten_dst}` : 'No rewrite', active: hitNat, color: tok.vpn },
     { lbl: 'Floating Rules', sub: hitFloat ? `Matched #${matchedStep.order}` : 'Checked', active: hitFloat, color: isPass ? tok.allow : tok.block },
     { lbl: 'Interface Rules', sub: hitIface ? `Matched #${matchedStep.order}` : hitFloat ? 'Skipped (quick)' : 'No match', active: hitIface, color: isPass ? tok.allow : tok.block },
     { lbl: String(d.decision).toUpperCase(), sub: d.implicit_default ? 'Default deny' : `Rule #${matchedStep?.order || '-'}`, active: true, color: isPass ? tok.allow : tok.block },
@@ -1046,10 +1274,24 @@ function renderSimResult(d, payload) {
     )
     .join('');
 
+  const canSaveAssertion = d.decision === 'pass' || d.decision === 'block' || d.decision === 'reject';
+  const saveAsrtBtn = canSaveAssertion
+    ? '<button type="button" class="btn btn-sm btn-primary" id="btnSaveSimAssertion" data-action="save-sim-assertion">Save as Assertion</button>'
+    : '<button type="button" class="btn btn-sm" id="btnSaveSimAssertion" disabled title="Only Pass or Block/Reject decisions can be saved as assertions">Save as Assertion</button>';
+
+  const flowHostSub = [
+    `${payload.src_ip}${srcHost ? ` (${srcHost.display})` : ''}`,
+    `→ ${payload.dst_ip}${dstHost ? ` (${dstHost.display})` : ''}${payload.dst_port ? `:${payload.dst_port}` : ''}`,
+    hitNat ? ` [NAT → ${d.nat_match.rewritten_dst}${natHost ? ` (${natHost.display})` : ''}]` : '',
+  ].join(' ');
+
   out.innerHTML = `
     <div class="verdict ${isPass ? 'pass' : 'block'}">
-      <div><div class="text-muted" style="font-size:10.5px; text-transform:uppercase; letter-spacing:0.06em;">Packet Decision</div><div class="mono" style="font-size:20px; font-weight:600;">${escHtml(d.decision.toUpperCase())}</div></div>
-      <div style="text-align:right; font-size:12.5px;">${escHtml(d.matched_description)}</div>
+      <div><div class="text-muted" style="font-size:10.5px; text-transform:uppercase; letter-spacing:0.06em;">Packet Decision</div><div class="mono" style="font-size:20px; font-weight:600;">${escHtml(d.decision.toUpperCase())}</div><div class="mono text-muted" style="font-size:11px; margin-top:2px;">${escHtml(flowHostSub)}</div></div>
+      <div class="verdict-actions">
+        <div style="text-align:right; font-size:12.5px;">${escHtml(d.matched_description)}</div>
+        ${saveAsrtBtn}
+      </div>
     </div>
     <div class="pipe-box">${pipeSvg}</div>
     <div style="overflow-x:auto;"><table class="data" aria-label="Rule evaluation trace">
@@ -1222,7 +1464,484 @@ async function revokeAcceptance(id, btn) {
   }
 }
 
+// ---- Policy Assertions (Intent Tests) ----
+function activeAssertionReport() {
+  if (WHATIF_ACTIVE && WHATIF_DELTA && WHATIF_DELTA.assertions_after) {
+    return WHATIF_DELTA.assertions_after;
+  }
+  return BUNDLE?.assertion_report || { total: 0, passed: 0, failed: 0, skipped: 0, results: [] };
+}
+
+function toggleAssertionsPanel(forceShow = null) {
+  const panel = document.getElementById('assertionsPanel');
+  const btn = document.getElementById('btnToggleAssertions');
+  if (!panel) return;
+  const shouldHide = forceShow === true ? false : forceShow === false ? true : !panel.classList.contains('hidden');
+  panel.classList.toggle('hidden', shouldHide);
+  if (btn) btn.setAttribute('aria-expanded', shouldHide ? 'false' : 'true');
+}
+
+function renderAssertions() {
+  const summaryEl = document.getElementById('assertionsSummaryStrip');
+  const listEl = document.getElementById('assertionsList');
+  const badgeEl = document.getElementById('assertionsBtnBadge');
+  if (!summaryEl || !listEl) return;
+
+  const items = BUNDLE?.assertions || [];
+  const report = activeAssertionReport();
+  const regressions = WHATIF_ACTIVE && WHATIF_DELTA ? WHATIF_DELTA.assertion_regressions || [] : [];
+  const fixes = WHATIF_ACTIVE && WHATIF_DELTA ? WHATIF_DELTA.assertion_fixes || [] : [];
+  const regMap = new Map(regressions.map((r) => [r.assertion_id, r]));
+  const fixMap = new Map(fixes.map((f) => [f.assertion_id, f]));
+  const resMap = new Map((report.results || []).map((r) => [r.assertion_id, r]));
+
+  if (badgeEl) {
+    badgeEl.textContent =
+      report.failed > 0
+        ? `${report.passed}/${report.total} · ${report.failed} FAIL`
+        : `${report.passed}/${report.total}`;
+    badgeEl.className = `badge ${
+      regressions.length > 0 || report.failed > 0
+        ? 'b-block'
+        : report.total > 0 && report.passed > 0
+          ? 'b-pass'
+          : 'b-info'
+    }`;
+  }
+
+  const regBadge =
+    regressions.length > 0
+      ? `<span class="badge b-regression">${regressions.length} REGRESSION${regressions.length === 1 ? '' : 'S'}</span>`
+      : '';
+  const fixBadge =
+    fixes.length > 0
+      ? `<span class="badge b-fixed">+${fixes.length} FIXED</span>`
+      : '';
+  summaryEl.innerHTML = `
+    <span class="badge b-pass">PASS ${report.passed}</span>
+    <span class="badge ${report.failed > 0 ? 'b-block' : 'b-skipped'}">FAIL ${report.failed}</span>
+    <span class="badge b-skipped">SKIP ${report.skipped}</span>
+    ${regBadge}
+    ${fixBadge}
+  `;
+
+  if (!items.length) {
+    listEl.innerHTML =
+      '<div class="text-muted" style="font-size:11.5px; padding:4px 0;">No policy assertions saved yet. Add one here, import a JSON suite, or lock in a trace from Packet Tester.</div>';
+    return;
+  }
+
+  listEl.innerHTML = items
+    .map((a) => {
+      const out = resMap.get(a.id);
+      const status = out ? out.status : a.enabled ? 'fail' : 'skipped';
+      const isReg = regMap.has(a.id);
+      const isFix = fixMap.has(a.id);
+      const statusCls =
+        status === 'pass' ? 'b-pass' : status === 'fail' ? 'b-block' : 'b-skipped';
+      const rowCls = `assertion-row assertion-${escHtml(status)}${isReg ? ' assertion-regressed' : ''}`;
+      const portSuffix = a.dst_port != null ? `:${escHtml(a.dst_port)}` : '';
+      const actualTxt = out?.actual_action ? String(out.actual_action).toUpperCase() : '—';
+      const ruleLink = out?.matched_rule_id
+        ? `<button type="button" class="btn btn-sm btn-ghost" data-jump-rule="${escHtml(out.matched_rule_id)}" title="Jump to matching rule">Rule →</button>`
+        : '';
+      const deltaBadge = isReg
+        ? '<span class="badge b-regression">REGRESSED (PASS → FAIL)</span>'
+        : isFix
+          ? '<span class="badge b-fixed">FIXED (FAIL → PASS)</span>'
+          : '';
+      return `<div class="${rowCls}" id="assertion-row-${escHtml(a.id)}" tabindex="-1">
+        <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
+          <input type="checkbox" ${a.enabled ? 'checked' : ''} data-assertion-toggle="${escHtml(a.id)}" aria-label="Enable assertion ${escHtml(a.name)}" />
+          <div class="assertion-main">
+            <div class="assertion-title-line">
+              <span class="badge ${statusCls}">${escHtml(String(status).toUpperCase())}</span>
+              ${deltaBadge}
+              <strong style="font-weight:600;">${escHtml(a.name)}</strong>
+              ${a.notes ? `<span class="text-muted" style="font-size:11px;">· ${escHtml(a.notes)}</span>` : ''}
+            </div>
+            <div class="assertion-spec-line">
+              <span>[${escHtml(zoneShort(a.src_zone))}] ${escHtml(a.src_ip)} → ${escHtml(a.dst_ip)} (${escHtml(String(a.protocol).toUpperCase())}${portSuffix})</span>
+              <span>Expected: <strong class="${a.expected_action === 'pass' ? 'text-allow' : 'text-block'}">${escHtml(String(a.expected_action).toUpperCase())}</strong></span>
+              <span>Actual: <strong>${escHtml(actualTxt)}</strong></span>
+            </div>
+            <div class="assertion-trace-line">
+              <span>${escHtml(out?.trace_summary || '')}</span>
+              ${ruleLink}
+            </div>
+          </div>
+        </div>
+        <span class="row-actions">
+          <button type="button" class="btn btn-sm" data-assertion-edit="${escHtml(a.id)}">Edit</button>
+          <button type="button" class="btn btn-sm btn-danger btn-hold" data-hold-action="delete-assertion" data-hold-id="${escHtml(a.id)}" title="Hold 0.7s to delete assertion"><span>Delete</span></button>
+        </span>
+      </div>`;
+    })
+    .join('');
+}
+
+function populateAssertionZoneSelect(selectedZone = '') {
+  const sel = document.getElementById('asrtZone');
+  if (!sel) return;
+  const ifaces = BUNDLE?.snapshot?.interfaces?.length
+    ? BUNDLE.snapshot.interfaces
+    : [{ id: 'wan', name: 'WAN' }, { id: 'lan', name: 'LAN' }];
+  const opts = ifaces.map(
+    (i) => `<option value="${escHtml(i.id)}">${escHtml(zoneFriendly(i.id, true))}</option>`,
+  );
+  if (
+    selectedZone &&
+    !ifaces.some(
+      (i) =>
+        i.id.toLowerCase() === selectedZone.toLowerCase() ||
+        i.name.toLowerCase() === selectedZone.toLowerCase(),
+    )
+  ) {
+    opts.push(`<option value="${escHtml(selectedZone)}">${escHtml(selectedZone)} (custom)</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  if (selectedZone) {
+    const match = ifaces.find(
+      (i) =>
+        i.id.toLowerCase() === selectedZone.toLowerCase() ||
+        i.name.toLowerCase() === selectedZone.toLowerCase(),
+    );
+    sel.value = match ? match.id : selectedZone;
+  }
+}
+
+function syncAssertionPortState() {
+  const proto = document.getElementById('asrtProto')?.value || 'tcp';
+  const portEl = document.getElementById('asrtPort');
+  if (!portEl) return;
+  if (proto === 'icmp') {
+    portEl.value = '';
+    portEl.disabled = true;
+    portEl.placeholder = 'N/A for ICMP';
+  } else {
+    portEl.disabled = false;
+    portEl.placeholder = '443 (optional)';
+  }
+}
+
+function openAssertionModal(editId = null) {
+  const titleEl = document.getElementById('assertionDialogTitle');
+  const errEl = document.getElementById('asrtErr');
+  errEl.textContent = '';
+
+  if (editId) {
+    const a = (BUNDLE?.assertions || []).find((x) => x.id === editId);
+    if (!a) return;
+    titleEl.textContent = 'Edit Policy Assertion';
+    document.getElementById('asrtId').value = a.id;
+    document.getElementById('asrtName').value = a.name;
+    populateAssertionZoneSelect(a.src_zone);
+    document.getElementById('asrtSrcIp').value = a.src_ip;
+    document.getElementById('asrtDstIp').value = a.dst_ip;
+    document.getElementById('asrtProto').value = a.protocol;
+    document.getElementById('asrtPort').value = a.dst_port != null ? String(a.dst_port) : '';
+    document.getElementById('asrtExpected').value = a.expected_action;
+    document.getElementById('asrtNotes').value = a.notes || '';
+    document.getElementById('asrtEnabled').checked = !!a.enabled;
+  } else {
+    titleEl.textContent = 'New Policy Assertion';
+    document.getElementById('asrtId').value = '';
+    document.getElementById('asrtName').value = '';
+    const firstIface = BUNDLE?.snapshot?.interfaces?.[0]?.id || 'lan';
+    populateAssertionZoneSelect(firstIface);
+    document.getElementById('asrtSrcIp').value = sampleIpForZone(firstIface);
+    document.getElementById('asrtDstIp').value = '1.1.1.1';
+    document.getElementById('asrtProto').value = 'tcp';
+    document.getElementById('asrtPort').value = '443';
+    document.getElementById('asrtExpected').value = 'pass';
+    document.getElementById('asrtNotes').value = '';
+    document.getElementById('asrtEnabled').checked = true;
+  }
+  syncAssertionPortState();
+  openModal('assertionDialog');
+}
+
+async function refreshAssertionsState() {
+  const res = await apiFetch('/api/assertions');
+  if (!res.ok) throw new Error(await res.text());
+  const data = await res.json();
+  if (BUNDLE) {
+    BUNDLE.assertions = data.assertions || [];
+    BUNDLE.assertion_report = data.report;
+  }
+  if (WHATIF_ACTIVE && WHATIF_RULES) {
+    await evalWhatIf();
+  } else {
+    renderAssertions();
+  }
+}
+
+async function submitAssertionForm(ev) {
+  ev.preventDefault();
+  const errEl = document.getElementById('asrtErr');
+  const btn = document.getElementById('btnAssertionSubmit');
+  errEl.textContent = '';
+
+  const editId = document.getElementById('asrtId').value.trim();
+  const name = document.getElementById('asrtName').value.trim();
+  const src_zone = document.getElementById('asrtZone').value.trim();
+  const src_ip = document.getElementById('asrtSrcIp').value.trim();
+  const dst_ip = document.getElementById('asrtDstIp').value.trim();
+  const protocol = document.getElementById('asrtProto').value;
+  const portRaw = document.getElementById('asrtPort').value.trim();
+  const expected_action = document.getElementById('asrtExpected').value;
+  const notes = document.getElementById('asrtNotes').value.trim();
+  const enabled = document.getElementById('asrtEnabled').checked;
+
+  let dst_port = null;
+  if (portRaw && protocol !== 'icmp') {
+    if (!/^\d+$/.test(portRaw) || Number(portRaw) < 1 || Number(portRaw) > 65535) {
+      errEl.textContent = 'Destination port must be between 1 and 65535.';
+      return;
+    }
+    dst_port = Number(portRaw);
+  }
+
+  btn.disabled = true;
+  try {
+    const payload = { name, src_zone, src_ip, dst_ip, protocol, dst_port, expected_action, enabled, notes };
+    const url = editId ? `/api/assertions/${encodeURIComponent(editId)}` : '/api/assertions';
+    const method = editId ? 'PUT' : 'POST';
+    const res = await apiFetch(url, {
+      method,
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      errEl.textContent = await res.text();
+      return;
+    }
+    closeModal('assertionDialog');
+    try {
+      await refreshAssertionsState();
+    } catch (refreshErr) {
+      showToast(`Assertion saved, but refreshing list failed: ${refreshErr?.message || 'error'}`, 'warn', 5000);
+    }
+    showToast(editId ? 'Policy assertion updated.' : 'Policy assertion added.', 'ok');
+  } catch (err) {
+    errEl.textContent = err?.message || 'Request failed';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function toggleAssertionEnabled(id, enabled) {
+  const a = (BUNDLE?.assertions || []).find((x) => x.id === id);
+  if (!a) return;
+  try {
+    const res = await apiFetch(`/api/assertions/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        name: a.name,
+        src_zone: a.src_zone,
+        src_ip: a.src_ip,
+        dst_ip: a.dst_ip,
+        protocol: a.protocol,
+        dst_port: a.dst_port,
+        expected_action: a.expected_action,
+        enabled,
+        notes: a.notes || '',
+      }),
+    });
+    if (!res.ok) {
+      showToast(`Toggle failed: ${await res.text()}`, 'error');
+      renderAssertions();
+      return;
+    }
+    await refreshAssertionsState();
+  } catch (err) {
+    showToast(`Toggle error: ${err?.message || 'timeout'}`, 'error');
+    renderAssertions();
+  }
+}
+
+async function deleteAssertionNow(id, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch(`/api/assertions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: csrfHeaders(),
+    });
+    if (!res.ok) {
+      showToast(`Delete assertion failed: ${await res.text()}`, 'error');
+      return;
+    }
+    await refreshAssertionsState();
+    showToast('Policy assertion deleted.', 'ok');
+  } catch (err) {
+    showToast(`Delete error: ${err?.message || 'timeout'}`, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runAllAssertionsNow() {
+  const btn = document.getElementById('btnRunAssertions');
+  if (btn) btn.disabled = true;
+  try {
+    if (WHATIF_ACTIVE && WHATIF_RULES) {
+      await evalWhatIf();
+      const report = activeAssertionReport();
+      showToast(
+        `Evaluated ${report.total} assertions (What-If): ${report.passed} pass, ${report.failed} fail, ${report.skipped} skip.`,
+        report.failed > 0 ? 'warn' : 'ok',
+      );
+      return;
+    }
+    const res = await apiFetch('/api/assertions/run', {
+      method: 'POST',
+      headers: csrfHeaders(),
+    });
+    if (!res.ok) {
+      showToast(`Assertion run failed: ${await res.text()}`, 'error');
+      return;
+    }
+    const report = await res.json();
+    if (BUNDLE) BUNDLE.assertion_report = report;
+    renderAssertions();
+    showToast(
+      `Evaluated ${report.total} assertions: ${report.passed} pass, ${report.failed} fail, ${report.skipped} skip.`,
+      report.failed > 0 ? 'warn' : 'ok',
+    );
+  } catch (err) {
+    showToast(`Assertion run error: ${err?.message || 'timeout'}`, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function exportAssertionsSuite() {
+  const items = BUNDLE?.assertions || [];
+  const json = JSON.stringify({ schema: 'gateview.assertions.v1', assertions: items }, null, 2);
+  const blob = new Blob([json], { type: 'application/json' });
+  const a = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  a.href = url;
+  const host = (BUNDLE?.snapshot?.hostname || 'gateview').replace(/[^a-zA-Z0-9_-]/g, '-');
+  a.download = `${host}-assertions.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast(`Exported ${items.length} policy assertion(s).`, 'ok');
+}
+
+function openAssertionImportModal() {
+  document.getElementById('asrtImportErr').textContent = '';
+  document.getElementById('asrtImportJson').value = '';
+  const fileEl = document.getElementById('asrtImportFile');
+  if (fileEl) fileEl.value = '';
+  openModal('assertionImportDialog');
+}
+
+async function submitAssertionImport(ev) {
+  ev.preventDefault();
+  const errEl = document.getElementById('asrtImportErr');
+  const btn = document.getElementById('btnAssertionImportSubmit');
+  const raw = document.getElementById('asrtImportJson').value.trim();
+  const mode = document.getElementById('asrtImportMode').value;
+  errEl.textContent = '';
+  if (!raw) {
+    errEl.textContent = 'Select a JSON file or paste an assertion suite.';
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const res = await apiFetch('/api/assertions/import', {
+      method: 'POST',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ mode, suite: raw }),
+    });
+    if (!res.ok) {
+      errEl.textContent = await res.text();
+      return;
+    }
+    const data = await res.json();
+    if (BUNDLE) {
+      BUNDLE.assertions = data.assertions || [];
+      BUNDLE.assertion_report = data.report;
+    }
+    closeModal('assertionImportDialog');
+    if (WHATIF_ACTIVE && WHATIF_RULES) await evalWhatIf();
+    else renderAssertions();
+    showToast(`Imported ${data.imported} policy assertion(s) (${data.mode}).`, 'ok');
+  } catch (err) {
+    errEl.textContent = err?.message || 'Import failed';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function saveLastSimAsAssertion() {
+  if (!LAST_SIM || !LAST_SIM.data || !LAST_SIM.payload) return;
+  const { data: d, payload: p } = LAST_SIM;
+  if (d.decision !== 'pass' && d.decision !== 'block' && d.decision !== 'reject') {
+    showToast('Only Pass or Block/Reject traces can be saved as assertions.', 'warn');
+    return;
+  }
+  const btn = document.getElementById('btnSaveSimAssertion');
+  if (btn) btn.disabled = true;
+  const expected = d.decision === 'pass' ? 'pass' : 'block';
+  const portPart = p.dst_port != null ? `:${p.dst_port}` : '';
+  const name = `${zoneShort(p.ingress_interface)} ${p.src_ip} → ${p.dst_ip} ${String(p.protocol).toUpperCase()}${portPart} (${expected.toUpperCase()})`.slice(0, 200);
+  const notes = `Locked from Packet Tester (${d.matched_description || 'simulated'})`.slice(0, 1000);
+  try {
+    const res = await apiFetch('/api/assertions', {
+      method: 'POST',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        name,
+        src_zone: p.ingress_interface,
+        src_ip: p.src_ip,
+        dst_ip: p.dst_ip,
+        protocol: p.protocol,
+        dst_port: p.dst_port,
+        expected_action: expected,
+        enabled: true,
+        notes,
+      }),
+    });
+    if (!res.ok) {
+      showToast(`Save assertion failed: ${await res.text()}`, 'error');
+      if (btn) btn.disabled = false;
+      return;
+    }
+    await refreshAssertionsState();
+    if (btn) btn.textContent = 'Saved ✓';
+    showToast(`Saved policy assertion: ${name}`, 'ok');
+  } catch (err) {
+    showToast(`Save assertion error: ${err?.message || 'timeout'}`, 'error');
+    if (btn) btn.disabled = false;
+  }
+}
+
+function focusAssertionRow(id) {
+  toggleAssertionsPanel(true);
+  const row = document.getElementById(`assertion-row-${id}`);
+  if (row) {
+    const reduced = window.reducedMotionMql ? window.reducedMotionMql.matches : false;
+    row.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+    row.focus({ preventScroll: true });
+  }
+}
+
 // ---- What-If & Safe-to-Prune ----
+function clearWhatIfState() {
+  WHATIF_ACTIVE = false;
+  WHATIF_RULES = null;
+  WHATIF_DELTA = null;
+  WHATIF_EXTRA_ALIASES = {};
+  WHATIF_CONSOLIDATION_NOTE = '';
+  document.getElementById('btnWhatIf')?.classList.remove('btn-primary');
+  document.getElementById('whatIfBanner')?.classList.add('hidden');
+}
+
 function toggleWhatIfMode() {
   if (!BUNDLE) return;
   WHATIF_ACTIVE = !WHATIF_ACTIVE;
@@ -1231,15 +1950,15 @@ function toggleWhatIfMode() {
   if (WHATIF_ACTIVE) {
     WHATIF_RULES = JSON.parse(JSON.stringify(BUNDLE.snapshot.rules));
     WHATIF_DELTA = null;
+    WHATIF_EXTRA_ALIASES = {};
+    WHATIF_CONSOLIDATION_NOTE = '';
     btn.classList.add('btn-primary');
     ban.classList.remove('hidden');
     renderWhatIfBanner();
   } else {
-    WHATIF_RULES = null;
-    WHATIF_DELTA = null;
-    btn.classList.remove('btn-primary');
-    ban.classList.add('hidden');
+    clearWhatIfState();
   }
+  renderAssertions();
   renderRules();
 }
 
@@ -1247,8 +1966,47 @@ function resetWhatIf() {
   if (!WHATIF_ACTIVE) return;
   WHATIF_RULES = JSON.parse(JSON.stringify(BUNDLE.snapshot.rules));
   WHATIF_DELTA = null;
+  WHATIF_EXTRA_ALIASES = {};
+  WHATIF_CONSOLIDATION_NOTE = '';
   renderWhatIfBanner();
+  renderAssertions();
   renderRules();
+}
+
+async function previewConsolidationInWhatIf(candidateId) {
+  if (!BUNDLE) return;
+  const cand = (BUNDLE.consolidations || []).find((c) => c.id === candidateId);
+  if (!cand) return;
+
+  if (!WHATIF_ACTIVE) {
+    WHATIF_ACTIVE = true;
+    WHATIF_RULES = JSON.parse(JSON.stringify(BUNDLE.snapshot.rules));
+    document.getElementById('btnWhatIf')?.classList.add('btn-primary');
+    document.getElementById('whatIfBanner')?.classList.remove('hidden');
+  }
+  // Start cleanly from current snapshot rules when applying a consolidation preview
+  const working = JSON.parse(JSON.stringify(BUNDLE.snapshot.rules));
+  const mergeSet = new Set(cand.rule_ids);
+  const anchorId = cand.rule_ids[0];
+  const nextRules = [];
+  let inserted = false;
+  for (const r of working) {
+    if (r.id === anchorId && !inserted) {
+      nextRules.push(JSON.parse(JSON.stringify(cand.merged_rule)));
+      inserted = true;
+    } else if (!mergeSet.has(r.id)) {
+      nextRules.push(r);
+    }
+  }
+  nextRules.forEach((r, idx) => { r.order = idx + 1; });
+
+  WHATIF_RULES = nextRules;
+  WHATIF_EXTRA_ALIASES = {};
+  WHATIF_EXTRA_ALIASES[cand.proposed_alias.name] = cand.proposed_alias;
+  WHATIF_CONSOLIDATION_NOTE = `Consolidation preview: ${cand.rule_ids.length} rules → 1 rule using proposed alias ${cand.proposed_alias.name} (${cand.proposed_alias.values.join(', ')}).`;
+
+  await evalWhatIf();
+  showToast(`Previewing consolidation (${cand.proposed_alias.name}) in What-If.`, 'ok', 3200);
 }
 
 async function whatIfToggleRule(ruleId) {
@@ -1276,6 +2034,856 @@ async function whatIfDeleteRule(ruleId) {
   WHATIF_RULES = WHATIF_RULES.filter((x) => x.id !== ruleId);
   WHATIF_RULES.forEach((r, i) => { r.order = i + 1; });
   await evalWhatIf();
+}
+
+function whatIfRuleDiffState(rule) {
+  if (!WHATIF_ACTIVE || !BUNDLE?.snapshot?.rules) return 'unchanged';
+  const orig = BUNDLE.snapshot.rules.find((x) => x.id === rule.id);
+  if (!orig) return 'new';
+  const changed =
+    orig.enabled !== rule.enabled ||
+    orig.action !== rule.action ||
+    orig.floating !== rule.floating ||
+    orig.quick !== rule.quick ||
+    orig.direction !== rule.direction ||
+    String(orig.interface).toLowerCase() !== String(rule.interface).toLowerCase() ||
+    orig.ip_family !== rule.ip_family ||
+    String(orig.protocol).toLowerCase() !== String(rule.protocol).toLowerCase() ||
+    orig.src !== rule.src ||
+    Boolean(orig.src_not) !== Boolean(rule.src_not) ||
+    (orig.src_port || '') !== (rule.src_port || '') ||
+    orig.dst !== rule.dst ||
+    Boolean(orig.dst_not) !== Boolean(rule.dst_not) ||
+    (orig.dst_port || '') !== (rule.dst_port || '') ||
+    (orig.gateway || '') !== (rule.gateway || '') ||
+    Boolean(orig.log) !== Boolean(rule.log) ||
+    (orig.description || '') !== (rule.description || '');
+  return changed ? 'edited' : 'unchanged';
+}
+
+function populateRuleEditorChoices(editingRule = null) {
+  const ifSel = document.getElementById('reInterface');
+  const epList = document.getElementById('reEndpointDatalist');
+  const portList = document.getElementById('rePortDatalist');
+  const posSel = document.getElementById('rePosition');
+  const ifaces = BUNDLE?.snapshot?.interfaces || [];
+  const aliases = Object.values(BUNDLE?.snapshot?.aliases || {});
+
+  if (ifSel) {
+    const opts = [
+      '<option value="floating">Floating (all interfaces)</option>',
+      ...ifaces.map(
+        (i) =>
+          `<option value="${escHtml(i.id)}">${escHtml(i.name)} (${escHtml(i.id)}${i.cidr ? ' · ' + escHtml(i.cidr) : ''})</option>`,
+      ),
+    ];
+    if (
+      editingRule &&
+      editingRule.interface &&
+      editingRule.interface !== 'floating' &&
+      !ifaces.some((i) => i.id.toLowerCase() === editingRule.interface.toLowerCase())
+    ) {
+      opts.push(
+        `<option value="${escHtml(editingRule.interface)}">${escHtml(editingRule.interface)}</option>`,
+      );
+    }
+    ifSel.innerHTML = opts.join('');
+  }
+
+  if (epList) {
+    const tokens = new Set(['any', '(self)']);
+    ifaces.forEach((i) => {
+      tokens.add(i.id);
+      tokens.add(`${i.id}ip`);
+      if (i.cidr) tokens.add(i.cidr);
+    });
+    aliases.filter((a) => a.alias_type !== 'port').forEach((a) => tokens.add(a.name));
+    (BUNDLE?.hosts || []).slice(0, 40).forEach((h) => tokens.add(h.ip));
+    epList.innerHTML = [...tokens].map((t) => `<option value="${escHtml(t)}"></option>`).join('');
+  }
+
+  if (portList) {
+    const ports = new Set(['22', '53', '80', '443', '3389', '8080', '8443', '51820']);
+    aliases.filter((a) => a.alias_type === 'port').forEach((a) => ports.add(a.name));
+    portList.innerHTML = [...ports].map((p) => `<option value="${escHtml(p)}"></option>`).join('');
+  }
+
+  if (posSel && !editingRule) {
+    const rules = (WHATIF_RULES || []).filter((r) => !r.automatic);
+    const posOpts = [
+      '<option value="top">Top (#1 — evaluated first)</option>',
+      '<option value="bottom">Bottom (end of rule table)</option>',
+      ...rules.slice(0, 40).map(
+        (r) =>
+          `<option value="before:${escHtml(r.id)}">Before #${escHtml(r.order)} (${escHtml(zoneShort(r.interface))}: ${escHtml((r.description || r.action).slice(0, 34))})</option>`,
+      ),
+    ];
+    posSel.innerHTML = posOpts.join('');
+  }
+
+  // Dynamically preserve any uncommon action or protocol on existing rules so editing never rewrites them
+  if (editingRule) {
+    const actSel = document.getElementById('reAction');
+    if (actSel && editingRule.action && ![...actSel.options].some((o) => o.value === editingRule.action)) {
+      const opt = document.createElement('option');
+      opt.value = editingRule.action;
+      opt.textContent = editingRule.action.toUpperCase();
+      actSel.appendChild(opt);
+    }
+    const protoSel = document.getElementById('reProtocol');
+    const normProto = (editingRule.protocol || 'any').toLowerCase();
+    if (protoSel && ![...protoSel.options].some((o) => o.value === normProto)) {
+      const opt = document.createElement('option');
+      opt.value = normProto;
+      opt.textContent = normProto.toUpperCase();
+      protoSel.appendChild(opt);
+    }
+  }
+}
+
+function syncRuleEditorFloatingState() {
+  const flt = document.getElementById('reFloating')?.checked;
+  const quickEl = document.getElementById('reQuick');
+  if (quickEl && !flt) {
+    quickEl.checked = true;
+  }
+}
+
+function openRuleEditorModal(ruleId = null) {
+  if (!BUNDLE) return;
+  if (!WHATIF_ACTIVE) toggleWhatIfMode();
+  const existing = ruleId ? (WHATIF_RULES || []).find((r) => r.id === ruleId) : null;
+  populateRuleEditorChoices(existing);
+
+  document.getElementById('ruleEditorTitle').textContent = existing
+    ? `Edit Firewall Rule #${existing.order}`
+    : 'New Firewall Rule';
+  document.getElementById('reRuleId').value = existing ? existing.id : '';
+  document.getElementById('rePositionRow')?.classList.toggle('hidden', !!existing);
+  document.getElementById('reErr').textContent = '';
+
+  const defaultIface = BUNDLE?.snapshot?.interfaces?.find((i) => i.id === 'lan')?.id
+    || BUNDLE?.snapshot?.interfaces?.[0]?.id
+    || 'lan';
+
+  document.getElementById('reAction').value = existing ? existing.action : 'pass';
+  document.getElementById('reDirection').value = existing ? existing.direction : 'in';
+  document.getElementById('reInterface').value = existing ? existing.interface : defaultIface;
+  document.getElementById('reIpFamily').value = existing ? existing.ip_family : 'inet';
+  document.getElementById('reProtocol').value = existing ? (existing.protocol || 'any').toLowerCase() : 'tcp';
+  document.getElementById('reEnabled').checked = existing ? !!existing.enabled : true;
+  document.getElementById('reFloating').checked = existing ? !!existing.floating : false;
+  document.getElementById('reQuick').checked = existing ? !!existing.quick : true;
+  document.getElementById('reLog').checked = existing ? !!existing.log : true;
+  document.getElementById('reSrc').value = existing ? existing.src : defaultIface;
+  document.getElementById('reSrcNot').checked = existing ? !!existing.src_not : false;
+  document.getElementById('reSrcPort').value = existing?.src_port || '';
+  document.getElementById('reDst').value = existing ? existing.dst : 'any';
+  document.getElementById('reDstNot').checked = existing ? !!existing.dst_not : false;
+  document.getElementById('reDstPort').value = existing?.dst_port || '';
+  document.getElementById('reGateway').value = existing?.gateway || '';
+  document.getElementById('reDescr').value = existing ? existing.description : '';
+  document.getElementById('btnRuleEditorSubmit').textContent = existing
+    ? 'Update Rule in Sandbox'
+    : 'Add Rule to Sandbox';
+
+  openModal('ruleEditorDialog');
+}
+
+async function submitRuleEditorForm(ev) {
+  ev.preventDefault();
+  if (!WHATIF_RULES) return;
+  const errEl = document.getElementById('reErr');
+  errEl.textContent = '';
+
+  const editId = document.getElementById('reRuleId').value.trim();
+  const action = document.getElementById('reAction').value;
+  const direction = document.getElementById('reDirection').value;
+  const ifaceRaw = document.getElementById('reInterface').value.trim();
+  const ipFamily = document.getElementById('reIpFamily').value;
+  const protocol = document.getElementById('reProtocol').value.trim().toLowerCase() || 'any';
+  const enabled = document.getElementById('reEnabled').checked;
+  const floating = document.getElementById('reFloating').checked || ifaceRaw === 'floating';
+  const quick = floating ? document.getElementById('reQuick').checked : true;
+  const log = document.getElementById('reLog').checked;
+  const src = document.getElementById('reSrc').value.trim() || 'any';
+  const srcNot = document.getElementById('reSrcNot').checked;
+  const srcPortRaw = document.getElementById('reSrcPort').value.trim();
+  const dst = document.getElementById('reDst').value.trim() || 'any';
+  const dstNot = document.getElementById('reDstNot').checked;
+  const dstPortRaw = document.getElementById('reDstPort').value.trim();
+  const gwRaw = document.getElementById('reGateway').value.trim();
+  const descr = document.getElementById('reDescr').value.trim();
+
+  if (!ifaceRaw) {
+    errEl.textContent = 'Select an interface or Floating.';
+    return;
+  }
+  if ((srcPortRaw || dstPortRaw) && !['tcp', 'udp', 'tcp/udp', 'any'].includes(protocol)) {
+    errEl.textContent = `Ports are only valid for TCP, UDP, TCP/UDP, or Any (selected: ${protocol}).`;
+    return;
+  }
+
+  const srcPort = srcPortRaw && srcPortRaw.toLowerCase() !== 'any' ? srcPortRaw : null;
+  const dstPort = dstPortRaw && dstPortRaw.toLowerCase() !== 'any' ? dstPortRaw : null;
+  const gateway = gwRaw || null;
+
+  if (editId) {
+    const target = WHATIF_RULES.find((r) => r.id === editId);
+    if (!target) {
+      errEl.textContent = 'Rule no longer exists in sandbox.';
+      return;
+    }
+    target.action = action;
+    target.direction = direction;
+    target.interface = ifaceRaw;
+    target.ip_family = ipFamily;
+    target.protocol = protocol;
+    target.enabled = enabled;
+    target.floating = floating;
+    target.quick = quick;
+    target.log = log;
+    target.src = src;
+    target.src_not = srcNot;
+    target.src_port = srcPort;
+    target.dst = dst;
+    target.dst_not = dstNot;
+    target.dst_port = dstPort;
+    target.gateway = gateway;
+    target.description = descr;
+    closeModal('ruleEditorDialog');
+    await evalWhatIf();
+    showToast(`Updated rule #${target.order} in What-If Sandbox.`, 'ok', 2600);
+  } else {
+    WHATIF_DRAFT_SEQ += 1;
+    const newRule = {
+      id: `draft-rule-${WHATIF_DRAFT_SEQ}`,
+      order: 1,
+      enabled,
+      floating,
+      automatic: false,
+      quick,
+      action,
+      interface: ifaceRaw,
+      direction,
+      ip_family: ipFamily,
+      protocol,
+      src,
+      src_not: srcNot,
+      src_port: srcPort,
+      dst,
+      dst_not: dstNot,
+      dst_port: dstPort,
+      gateway,
+      log,
+      description: descr || `${action.toUpperCase()} ${src} -> ${dst}`,
+      stats: null,
+    };
+    const pos = document.getElementById('rePosition')?.value || 'top';
+    if (pos === 'top') {
+      WHATIF_RULES.unshift(newRule);
+    } else if (pos === 'bottom') {
+      WHATIF_RULES.push(newRule);
+    } else if (pos.startsWith('before:')) {
+      const refId = pos.slice(7);
+      const idx = WHATIF_RULES.findIndex((r) => r.id === refId);
+      if (idx >= 0) WHATIF_RULES.splice(idx, 0, newRule);
+      else WHATIF_RULES.push(newRule);
+    } else {
+      WHATIF_RULES.unshift(newRule);
+    }
+    WHATIF_RULES.forEach((r, i) => { r.order = i + 1; });
+    closeModal('ruleEditorDialog');
+    await evalWhatIf();
+    showToast(`Added new ${action.toUpperCase()} rule at #${newRule.order} in What-If Sandbox.`, 'ok', 2800);
+  }
+}
+
+// ---- Staged OPNsense Push & 60s Dead-Man's-Switch Rollback ----
+function stopRollbackTimers() {
+  if (ROLLBACK_TICK_TIMER) {
+    clearInterval(ROLLBACK_TICK_TIMER);
+    ROLLBACK_TICK_TIMER = null;
+  }
+  if (ROLLBACK_PROBE_TIMER) {
+    clearInterval(ROLLBACK_PROBE_TIMER);
+    ROLLBACK_PROBE_TIMER = null;
+  }
+}
+
+function closeStagedPushModal() {
+  if (ACTIVE_ROLLBACK) ACTIVE_ROLLBACK.finished = true;
+  stopRollbackTimers();
+  closeModal('stagedPushDialog');
+}
+
+function setStagedPushStep(step) {
+  const isCountdown = step === 'countdown';
+  document.getElementById('pushStepReview')?.classList.toggle('hidden', isCountdown);
+  document.getElementById('pushStepCountdown')?.classList.toggle('hidden', !isCountdown);
+  const badge = document.getElementById('stagedPushStepBadge');
+  if (badge) {
+    badge.textContent = isCountdown
+      ? 'Step 2 · 60s Dead-Man\'s-Switch'
+      : 'Step 1 · Dry-Run Review';
+  }
+}
+
+async function openStagedPushModal() {
+  if (!WHATIF_ACTIVE || !WHATIF_RULES) return;
+  stopRollbackTimers();
+  ACTIVE_ROLLBACK = null;
+  STAGED_PUSH_RESP = null;
+  setStagedPushStep('review');
+  document.getElementById('pushReviewErr').textContent = '';
+  const ovAck = document.getElementById('pushOverrideAck');
+  if (ovAck) ovAck.checked = false;
+
+  // Populate target selector from fleet targets
+  const sel = document.getElementById('pushTargetSelect');
+  if (sel) {
+    if (FLEET_TARGETS.length > 0) {
+      sel.disabled = false;
+      sel.innerHTML = FLEET_TARGETS.map(
+        (t) =>
+          `<option value="${escHtml(t.id)}">${escHtml(t.client_name)}${t.site_name ? ' · ' + escHtml(t.site_name) : ''} (${escHtml(t.url)})</option>`,
+      ).join('');
+    } else {
+      sel.disabled = true;
+      sel.innerHTML = '<option value="">No OPNsense fleet target configured (Dry-Run preview only)</option>';
+    }
+  }
+
+  const expBtn = document.getElementById('pushExportXmlFallbackBtn');
+  if (expBtn) {
+    expBtn.classList.toggle('hidden', !(BUNDLE && BUNDLE.has_raw_xml));
+  }
+
+  openModal('stagedPushDialog');
+  await refreshStagedPushPlan();
+}
+
+function updatePushLiveButtonLock() {
+  const btn = document.getElementById('btnPushLiveExec');
+  if (!btn) return;
+  const resp = STAGED_PUSH_RESP;
+  if (!resp || !resp.target_configured || !(resp.plan?.operations || []).length) {
+    btn.disabled = true;
+    const span = btn.querySelector('span');
+    if (span) {
+      span.textContent = !resp?.target_configured
+        ? 'No OPNsense Target'
+        : 'No Live Ops to Push';
+    }
+    return;
+  }
+  const blocked = !!resp.plan?.safety_gate?.blocked_by_safety_gate;
+  const acked = !!document.getElementById('pushOverrideAck')?.checked;
+  if (blocked && !acked) {
+    btn.disabled = true;
+    const span = btn.querySelector('span');
+    if (span) span.textContent = 'Locked by Safety Gate';
+  } else {
+    btn.disabled = false;
+    const span = btn.querySelector('span');
+    if (span) span.textContent = blocked ? 'Hold to Override & Push' : 'Hold to Push Live';
+  }
+}
+
+async function refreshStagedPushPlan() {
+  if (!WHATIF_RULES) return;
+  const reqSeq = ++PUSH_PLAN_SEQ;
+  const errEl = document.getElementById('pushReviewErr');
+  errEl.textContent = '';
+  const liveBtn = document.getElementById('btnPushLiveExec');
+  if (liveBtn) liveBtn.disabled = true;
+  const selVal = document.getElementById('pushTargetSelect')?.value;
+  const targetId = selVal ? Number(selVal) : null;
+
+  try {
+    const res = await apiFetch('/api/whatif/push-plan', {
+      method: 'POST',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        rules: WHATIF_RULES,
+        target_id: targetId,
+        record_audit: false,
+      }),
+    });
+    if (reqSeq !== PUSH_PLAN_SEQ) return;
+    if (!res.ok) {
+      errEl.textContent = await res.text();
+      return;
+    }
+    STAGED_PUSH_RESP = await res.json();
+    renderStagedPushReview(STAGED_PUSH_RESP);
+  } catch (err) {
+    if (reqSeq !== PUSH_PLAN_SEQ) return;
+    errEl.textContent = `Push plan failed: ${err?.message || 'timeout'}`;
+  }
+}
+
+function renderStagedPushReview(resp) {
+  const plan = resp.plan;
+  const ops = plan.operations || [];
+  const legacy = plan.unsupported_legacy_rules || [];
+  const sg = plan.safety_gate || {};
+
+  // Target hint
+  const hintEl = document.getElementById('pushTargetHint');
+  if (hintEl) {
+    if (!resp.target_configured) {
+      hintEl.textContent = 'Configure an OPNsense target in Fleet & Snaps to push live. Dry-run preview and copyable API snippet are ready below.';
+    } else if (resp.target_mismatch_warning) {
+      hintEl.textContent = `Warning: ${resp.target_mismatch_warning}`;
+    } else {
+      hintEl.textContent = `Target: ${resp.target_url} · ${resp.rollback_window_secs}s OPNsense rollback window on apply.`;
+    }
+  }
+
+  // Ops summary chips
+  const counts = { add_rule: 0, update_rule: 0, toggle_rule: 0, delete_rule: 0 };
+  ops.forEach((o) => { if (counts[o.op] != null) counts[o.op] += 1; });
+  const sumEl = document.getElementById('pushOpsSummary');
+  if (sumEl) {
+    sumEl.innerHTML = `
+      <span class="badge b-pass">+${counts.add_rule} Add</span>
+      <span class="badge b-info">~${counts.update_rule} Update</span>
+      <span class="badge b-medium">⇄${counts.toggle_rule} Toggle</span>
+      <span class="badge b-block">-${counts.delete_rule} Delete</span>
+      ${legacy.length ? `<span class="badge b-medium">⚠ ${legacy.length} Legacy Skipped</span>` : ''}
+      <span class="mono text-muted" style="margin-left:auto;">Score: ${escHtml(plan.score_before)} → ${escHtml(plan.score_after)}</span>
+    `;
+  }
+
+  // Safety Gate checklist
+  const regs = sg.assertion_regressions || [];
+  const lockouts = sg.anti_lockout_warnings || [];
+  const critExps = sg.new_critical_exposures || [];
+  const sgEl = document.getElementById('pushSafetyChecklist');
+  if (sgEl) {
+    const asrtCls = regs.length > 0 ? 'push-safety-fail' : 'push-safety-pass';
+    const lockCls = lockouts.length > 0 ? 'push-safety-fail' : 'push-safety-pass';
+    const expCls = critExps.length > 0 ? 'push-safety-warn' : 'push-safety-pass';
+    sgEl.innerHTML = `
+      <div class="push-safety-item ${asrtCls}">
+        <div class="push-safety-hdr"><span>Policy Assertions</span><span class="badge ${regs.length > 0 ? 'b-block' : 'b-pass'}">${regs.length > 0 ? `${regs.length} FAIL` : 'PASS'}</span></div>
+        ${regs.length > 0
+          ? `<ul class="push-safety-list">${regs.map((r) => `<li><strong>PASS → FAIL:</strong> ${escHtml(r.name)}</li>`).join('')}</ul>`
+          : `<div class="text-muted">${plan.assertions_after.total > 0 ? `${plan.assertions_after.passed}/${plan.assertions_after.total} enabled assertions passing.` : 'No regressions detected.'}</div>`}
+      </div>
+      <div class="push-safety-item ${lockCls}">
+        <div class="push-safety-hdr"><span>Anti-Lockout Gate</span><span class="badge ${lockouts.length > 0 ? 'b-block' : 'b-pass'}">${lockouts.length > 0 ? `${lockouts.length} WARN` : 'PASS'}</span></div>
+        ${lockouts.length > 0
+          ? `<ul class="push-safety-list">${lockouts.map((w) => `<li>${escHtml(w)}</li>`).join('')}</ul>`
+          : '<div class="text-muted">LAN / management access rules remain active.</div>'}
+      </div>
+      <div class="push-safety-item ${expCls}">
+        <div class="push-safety-hdr"><span>External Exposure</span><span class="badge ${critExps.length > 0 ? 'b-medium' : 'b-pass'}">${critExps.length > 0 ? `+${critExps.length} HIGH/CRIT` : 'CLEAN'}</span></div>
+        ${critExps.length > 0
+          ? `<ul class="push-safety-list">${critExps.map((e) => `<li><strong>${escHtml(String(e.risk_tier).toUpperCase())}:</strong> ${escHtml(e.interface)}:${escHtml(e.external_port)} → ${escHtml(e.target)}</li>`).join('')}</ul>`
+          : '<div class="text-muted">No new Critical or High WAN exposures introduced.</div>'}
+      </div>
+    `;
+  }
+
+  // Unsupported legacy rule warnings
+  const legEl = document.getElementById('pushLegacyBox');
+  if (legEl) {
+    if (legacy.length > 0 || (plan.warnings || []).length > 0) {
+      legEl.classList.remove('hidden');
+      const items = [
+        ...legacy.map(
+          (u) => `<li><strong>${escHtml(u.attempted_action.toUpperCase())} ${escHtml(u.rule_id)}:</strong> ${escHtml(u.reason)}</li>`,
+        ),
+        ...(plan.warnings || []).map((w) => `<li>${escHtml(w)}</li>`),
+      ];
+      legEl.innerHTML = `<div style="font-weight:600; margin-bottom:4px;">Compatibility &amp; Legacy Warnings</div><ul class="push-safety-list">${items.join('')}</ul>`;
+    } else {
+      legEl.classList.add('hidden');
+      legEl.innerHTML = '';
+    }
+  }
+
+  // Operations diff list
+  const diffEl = document.getElementById('pushDiffList');
+  if (diffEl) {
+    if (ops.length === 0) {
+      diffEl.innerHTML = '<div class="text-muted" style="font-size:11.5px; padding:4px;">No actionable OPNsense MVC operations staged.</div>';
+    } else {
+      diffEl.innerHTML = ops
+        .map((o) => {
+          const bCls =
+            o.op === 'add_rule'
+              ? 'b-pass'
+              : o.op === 'delete_rule'
+                ? 'b-block'
+                : o.op === 'toggle_rule'
+                  ? 'b-medium'
+                  : 'b-info';
+          const lbl = o.op.replace('_rule', '').toUpperCase();
+          return `<div class="push-diff-item"><span class="badge ${bCls}">${escHtml(lbl)}</span><span class="mono">${escHtml(o.summary)}</span></div>`;
+        })
+        .join('');
+    }
+  }
+
+  // Override gate checkbox
+  const ovBox = document.getElementById('pushOverrideBox');
+  const ovAck = document.getElementById('pushOverrideAck');
+  if (ovBox && ovAck) {
+    ovBox.classList.toggle('hidden', !sg.blocked_by_safety_gate);
+    if (!sg.blocked_by_safety_gate) ovAck.checked = false;
+  }
+
+  // Copyable OPNsense API preview
+  const pre = document.getElementById('pushApiSnippet');
+  if (pre) pre.textContent = plan.opnsense_api_preview || '';
+
+  updatePushLiveButtonLock();
+}
+
+function copyStagedPushSnippet() {
+  const txt = document.getElementById('pushApiSnippet')?.textContent || '';
+  if (!txt) return;
+  navigator.clipboard?.writeText(txt).then(
+    () => showToast('OPNsense API preview snippet copied.', 'ok', 2200),
+    () => showToast('Could not copy to clipboard.', 'error'),
+  );
+}
+
+async function executeStagedPush() {
+  if (!WHATIF_RULES || !STAGED_PUSH_RESP) return;
+  const errEl = document.getElementById('pushReviewErr');
+  errEl.textContent = '';
+  const btn = document.getElementById('btnPushLiveExec');
+  if (btn) btn.disabled = true;
+
+  const selVal = document.getElementById('pushTargetSelect')?.value;
+  const targetId = selVal ? Number(selVal) : STAGED_PUSH_RESP.target_id;
+  const forceOverride = !!document.getElementById('pushOverrideAck')?.checked;
+
+  const applySeq = ++PUSH_PLAN_SEQ;
+  PUSH_APPLY_IN_FLIGHT = true;
+  const execBtn = document.getElementById('btnPushLiveExec');
+  if (execBtn) execBtn.disabled = true;
+
+  try {
+    const res = await apiFetch(
+      '/api/whatif/push-apply',
+      {
+        method: 'POST',
+        headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          rules: WHATIF_RULES,
+          target_id: targetId,
+          force_override: forceOverride,
+        }),
+      },
+      25000,
+    );
+    PUSH_APPLY_IN_FLIGHT = false;
+    if (!res.ok) {
+      const rawErr = await res.text();
+      let displayErr = rawErr;
+      try {
+        const parsed = JSON.parse(rawErr);
+        if (parsed.error) {
+          displayErr = `${parsed.error}${parsed.apply_called === false ? ' (OPNsense /apply was NOT called.)' : ''}${parsed.reverted_via_savepoint ? ' Reverted cleanly via savepoint.' : ''}`;
+        }
+      } catch (e) {
+        void e;
+      }
+      errEl.textContent = displayErr;
+      loadPushAudit();
+      updatePushLiveButtonLock();
+      return;
+    }
+    const data = await res.json();
+    loadPushAudit();
+    const dlg = document.getElementById('stagedPushDialog');
+    if (applySeq !== PUSH_PLAN_SEQ || !dlg || !dlg.open) {
+      showToast('Push completed after modal closed; check Push History immediately.', 'warn', 6000);
+      return;
+    }
+    enterRollbackCountdown(data);
+  } catch (err) {
+    PUSH_APPLY_IN_FLIGHT = false;
+    errEl.textContent = `Push outcome UNKNOWN (${err?.message || 'timeout/abort'}). The firewall may or may not have applied staged changes. Inspect Push History and firewall before retrying.`;
+    loadPushAudit();
+    if (execBtn) execBtn.disabled = true;
+  }
+}
+
+function enterRollbackCountdown(applyResp) {
+  setStagedPushStep('countdown');
+  const card = document.getElementById('pushCountdownCard');
+  const numEl = document.getElementById('pushCountdownNum');
+  const fillEl = document.getElementById('pushCountdownFill');
+  const subEl = document.getElementById('pushCountdownSubtitle');
+  const revEl = document.getElementById('pushRollbackRevBadge');
+  const outEl = document.getElementById('pushFinalOutcome');
+  const errEl = document.getElementById('pushCountdownErr');
+  const confirmBtn = document.getElementById('btnPushConfirm');
+  const probeBtn = document.getElementById('btnPushProbeNow');
+
+  card?.classList.remove('state-confirmed', 'state-expired');
+  if (outEl) {
+    outEl.classList.add('hidden');
+    outEl.innerHTML = '';
+  }
+  if (errEl) errEl.textContent = '';
+
+  const opsEl = document.getElementById('pushAppliedOpsList');
+  if (opsEl) {
+    opsEl.innerHTML = (applyResp.completed_ops || [])
+      .map(
+        (o) =>
+          `<div class="push-diff-item"><span class="badge b-pass">${escHtml(o.result)}</span><span class="mono">${escHtml(o.summary)}</span></div>`,
+      )
+      .join('');
+  }
+
+  if (!applyResp.rollback_supported || !applyResp.rollback_revision) {
+    card?.classList.add('state-confirmed');
+    if (numEl) numEl.textContent = 'LIVE';
+    if (fillEl) fillEl.style.width = '100%';
+    if (subEl) subEl.textContent = 'Target applied changes directly (no server-side rollback revision returned).';
+    if (revEl) revEl.textContent = 'Direct Apply';
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (probeBtn) probeBtn.disabled = false;
+    setHeartbeatUi('ok', `Applied ${applyResp.completed_ops.length} op(s) on ${applyResp.target_url}`);
+    return;
+  }
+
+  const totalSecs = Math.max(1, Number(applyResp.rollback_window_secs || 60));
+  const deadlineMs = Date.now() + totalSecs * 1000;
+  ACTIVE_ROLLBACK = {
+    auditId: applyResp.audit_id,
+    targetId: applyResp.target_id,
+    targetUrl: applyResp.target_url,
+    revision: applyResp.rollback_revision,
+    totalSecs,
+    deadlineMs,
+    finished: false,
+  };
+
+  if (revEl) revEl.textContent = `Rev: ${applyResp.rollback_revision}`;
+  if (confirmBtn) confirmBtn.disabled = false;
+  if (probeBtn) probeBtn.disabled = false;
+  setHeartbeatUi('pending', `Probing ${applyResp.target_url}...`);
+
+  const tick = () => {
+    if (!ACTIVE_ROLLBACK || ACTIVE_ROLLBACK.finished) return;
+    const remMs = Math.max(0, ACTIVE_ROLLBACK.deadlineMs - Date.now());
+    const remSecs = Math.ceil(remMs / 1000);
+    if (numEl) numEl.textContent = `${remSecs}s`;
+    if (fillEl) fillEl.style.width = `${Math.round((remMs / (totalSecs * 1000)) * 100)}%`;
+    if (remMs <= 0) {
+      markRollbackExpiredUi();
+    }
+  };
+
+  tick();
+  stopRollbackTimers();
+  ROLLBACK_TICK_TIMER = setInterval(tick, 250);
+  probeStagedPushNow();
+  ROLLBACK_PROBE_TIMER = setInterval(probeStagedPushNow, 4000);
+}
+
+function setHeartbeatUi(state, text) {
+  const dot = document.getElementById('pushHeartbeatDot');
+  const txt = document.getElementById('pushHeartbeatText');
+  if (dot) {
+    dot.classList.remove('heartbeat-ok', 'heartbeat-fail', 'heartbeat-pending');
+    dot.classList.add(
+      state === 'ok' ? 'heartbeat-ok' : state === 'fail' ? 'heartbeat-fail' : 'heartbeat-pending',
+    );
+  }
+  if (txt) txt.textContent = text;
+}
+
+function markRollbackExpiredUi() {
+  stopRollbackTimers();
+  if (ACTIVE_ROLLBACK) ACTIVE_ROLLBACK.finished = true;
+  const card = document.getElementById('pushCountdownCard');
+  card?.classList.remove('state-confirmed');
+  card?.classList.add('state-expired');
+  const numEl = document.getElementById('pushCountdownNum');
+  const fillEl = document.getElementById('pushCountdownFill');
+  const subEl = document.getElementById('pushCountdownSubtitle');
+  const outEl = document.getElementById('pushFinalOutcome');
+  const confirmBtn = document.getElementById('btnPushConfirm');
+  if (numEl) numEl.textContent = '0s';
+  if (fillEl) fillEl.style.width = '0%';
+  if (subEl) subEl.textContent = 'Confirmation window expired without confirmation. Remote rollback was not independently verified; re-sync the firewall to confirm state.';
+  if (confirmBtn) confirmBtn.disabled = true;
+  if (outEl) {
+    outEl.classList.remove('hidden');
+    outEl.innerHTML = '<div class="push-override-box"><strong>Expired (Unverified):</strong> The confirmation window expired without confirmation. Remote rollback was not independently verified. Re-sync the firewall to confirm state.</div>';
+  }
+  setHeartbeatUi('fail', 'Window expired (unverified) — re-sync firewall');
+  // Trigger one server-side probe so SQLite audit row transitions immediately if not yet ticked
+  if (ACTIVE_ROLLBACK) {
+    apiFetch('/api/whatif/push-probe', {
+      method: 'POST',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        target_id: ACTIVE_ROLLBACK.targetId,
+        rollback_revision: ACTIVE_ROLLBACK.revision,
+      }),
+    })
+      .then(() => loadPushAudit())
+      .catch(() => {});
+  }
+}
+
+async function probeStagedPushNow() {
+  if (!ACTIVE_ROLLBACK) return;
+  try {
+    const res = await apiFetch(
+      '/api/whatif/push-probe',
+      {
+        method: 'POST',
+        headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          target_id: ACTIVE_ROLLBACK.targetId,
+          rollback_revision: ACTIVE_ROLLBACK.revision,
+        }),
+      },
+      6000,
+    );
+    if (!res.ok) {
+      setHeartbeatUi('fail', `Probe failed (HTTP ${res.status}) — verify firewall connectivity`);
+      return;
+    }
+    const data = await res.json();
+    if (data.state === 'outcome_unknown') {
+      stopRollbackTimers();
+      if (ACTIVE_ROLLBACK) ACTIVE_ROLLBACK.finished = true;
+      const confirmBtn = document.getElementById('btnPushConfirm');
+      if (confirmBtn) confirmBtn.disabled = true;
+      setHeartbeatUi('fail', 'Outcome unknown — re-sync firewall to confirm state');
+      return;
+    }
+    if (data.expired || data.state === 'expired_unverified' || data.state === 'rolled_back') {
+      markRollbackExpiredUi();
+      return;
+    }
+    if (data.reachable) {
+      setHeartbeatUi('ok', `Target reachable (${data.latency_ms} ms) — safe to confirm`);
+    } else {
+      setHeartbeatUi('fail', `Target unreachable (${data.detail}) — OPNsense will auto-revert in ${data.remaining_secs}s`);
+    }
+  } catch (err) {
+    setHeartbeatUi('fail', `Probe error: ${err?.message || 'timeout'}`);
+  }
+}
+
+async function confirmStagedPushNow() {
+  if (!ACTIVE_ROLLBACK || ACTIVE_ROLLBACK.finished) return;
+  const errEl = document.getElementById('pushCountdownErr');
+  const confirmBtn = document.getElementById('btnPushConfirm');
+  errEl.textContent = '';
+  if (confirmBtn) confirmBtn.disabled = true;
+
+  try {
+    const res = await apiFetch(
+      '/api/whatif/push-confirm',
+      {
+        method: 'POST',
+        headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          target_id: ACTIVE_ROLLBACK.targetId,
+          rollback_revision: ACTIVE_ROLLBACK.revision,
+          audit_id: ACTIVE_ROLLBACK.auditId,
+        }),
+      },
+      10000,
+    );
+    if (!res.ok) {
+      const msg = await res.text();
+      errEl.textContent = msg;
+      if (res.status === 409) {
+        markRollbackExpiredUi();
+      } else if (confirmBtn) {
+        confirmBtn.disabled = false;
+      }
+      loadPushAudit();
+      return;
+    }
+    const data = await res.json();
+    stopRollbackTimers();
+    ACTIVE_ROLLBACK.finished = true;
+    const card = document.getElementById('pushCountdownCard');
+    card?.classList.remove('state-expired');
+    card?.classList.add('state-confirmed');
+    const numEl = document.getElementById('pushCountdownNum');
+    const fillEl = document.getElementById('pushCountdownFill');
+    const subEl = document.getElementById('pushCountdownSubtitle');
+    const outEl = document.getElementById('pushFinalOutcome');
+    if (numEl) numEl.textContent = 'KEPT';
+    if (fillEl) fillEl.style.width = '100%';
+    if (subEl) subEl.textContent = 'Connectivity verified and OPNsense rollback timer cancelled.';
+    setHeartbeatUi('ok', `Confirmed (${data.probe?.latency_ms ?? 0} ms) — changes committed`);
+    if (outEl) {
+      outEl.classList.remove('hidden');
+      outEl.innerHTML = `<div class="push-safety-item push-safety-pass"><strong>Changes Committed:</strong> ${escHtml(data.detail)}</div>`;
+    }
+    showToast('OPNsense rollback cancelled; changes are now permanent.', 'ok', 3600);
+    loadPushAudit();
+  } catch (err) {
+    errEl.textContent = `Confirm failed: ${err?.message || 'timeout'}`;
+    if (confirmBtn) confirmBtn.disabled = false;
+  }
+}
+
+async function loadPushAudit() {
+  try {
+    const res = await apiFetch('/api/push-audit');
+    if (!res.ok) return;
+    PUSH_AUDIT_LIST = await res.json();
+    renderPushAuditTable();
+  } catch (e) {
+    void e;
+  }
+}
+
+function renderPushAuditTable() {
+  const tbody = document.getElementById('pushAuditTbody');
+  if (!tbody) return;
+  if (!PUSH_AUDIT_LIST.length) {
+    tbody.innerHTML =
+      '<tr><td colspan="7" class="text-muted" style="text-align:center; padding:16px;">No local OPNsense push events recorded yet. Stage a push from the What-If Sandbox.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = PUSH_AUDIT_LIST.map((e) => {
+    const modeCls =
+      e.mode === 'confirmed'
+        ? 'b-pass'
+        : e.mode === 'applied' || e.mode === 'pending' || e.mode === 'expired_unverified' || e.mode === 'outcome_unknown'
+          ? 'b-medium'
+          : e.mode === 'dry_run'
+            ? 'b-info'
+            : 'b-block';
+    let opsTxt = '-';
+    try {
+      const o = JSON.parse(e.ops_summary_json || '{}');
+      opsTxt = `+${o.add || 0} ~${o.update || 0} ⇄${o.toggle || 0} -${o.delete || 0}${o.unsupported_legacy ? ` (⚠${o.unsupported_legacy} legacy)` : ''}`;
+    } catch (err) {
+      void err;
+    }
+    const ts = (e.timestamp || '').slice(0, 19).replace('T', ' ');
+    return `<tr>
+      <td data-label="Time" class="mono">${escHtml(ts)}</td>
+      <td data-label="Target" class="mono text-cobalt">${escHtml(e.target_url)}</td>
+      <td data-label="Status"><span class="badge ${modeCls}">${escHtml(e.mode)}</span></td>
+      <td data-label="Operations" class="mono">${escHtml(opsTxt)}</td>
+      <td data-label="Assertions" class="mono">${escHtml(e.assertion_summary || '-')}</td>
+      <td data-label="Rollback Rev" class="mono">${escHtml(e.rollback_revision || '-')}</td>
+      <td data-label="Detail" class="col-desc">${escHtml(e.detail || '-')}</td>
+    </tr>`;
+  }).join('');
 }
 
 function triggerXmlDownload(xml, filename) {
@@ -1319,31 +2927,69 @@ async function exportPatchedXml() {
 }
 
 async function evalWhatIf() {
+  const seq = ++WHATIF_EVAL_SEQ;
   try {
     const res = await apiFetch('/api/whatif', {
       method: 'POST',
       headers: csrfHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ profile: COMPLIANCE_PROFILE, rules: WHATIF_RULES }),
+      body: JSON.stringify({
+        profile: COMPLIANCE_PROFILE,
+        rules: WHATIF_RULES,
+        extra_aliases: WHATIF_EXTRA_ALIASES,
+      }),
     });
-    if (res.ok) WHATIF_DELTA = await res.json();
-    else showToast(`What-If error: ${await res.text()}`, 'error');
+    if (seq !== WHATIF_EVAL_SEQ || !WHATIF_ACTIVE) return;
+    if (res.ok) {
+      WHATIF_DELTA = await res.json();
+      if ((WHATIF_DELTA.assertion_regressions || []).length > 0) {
+        toggleAssertionsPanel(true);
+      }
+    } else {
+      WHATIF_DELTA = null;
+      showToast(`What-If error: ${await res.text()}`, 'error');
+    }
   } catch (err) {
+    if (seq !== WHATIF_EVAL_SEQ || !WHATIF_ACTIVE) return;
+    WHATIF_DELTA = null;
     showToast(`What-If timeout: ${err?.message || 'error'}`, 'error');
   }
   renderWhatIfBanner();
+  renderAssertions();
   renderRules();
 }
 
 function renderWhatIfBanner() {
   const ban = document.getElementById('whatIfBanner');
   if (!ban) return;
-  const exportBtn =
-    BUNDLE && BUNDLE.has_raw_xml
-      ? '<button type="button" class="btn btn-sm btn-primary" data-action="export-xml">Export Patched XML</button>'
-      : '<button type="button" class="btn btn-sm" disabled title="Upload a config.xml backup to enable XML export">Export XML (no raw XML)</button>';
+  const hasExtraAlias = Object.keys(WHATIF_EXTRA_ALIASES || {}).length > 0;
+  const pMeta = getPlatformMeta(BUNDLE?.snapshot?.platform);
+  const readOnlyBadge = !pMeta.livePush
+    ? `<span class="badge b-readonly" title="${escHtml(pMeta.label)} snapshots support in-memory What-If scoring, assertions, and matrix simulation; live push targets OPNsense only">${escHtml(pMeta.xmlWrite ? 'XML Export Only' : `Read-Only (${pMeta.label})`)}</span>`
+    : '';
+  const newRuleBtn = '<button type="button" class="btn btn-sm btn-primary" id="btnWhatIfNewRule" data-action="whatif-new-rule">+ New Rule</button>';
+  const stagePushBtn = !pMeta.livePush
+    ? `<button type="button" class="btn btn-sm" id="btnWhatIfStagePush" disabled title="${escHtml(pMeta.label)} is read-only for live push; OPNsense MVC live push only targets OPNsense">Push Live (OPNsense only)</button>`
+    : hasExtraAlias
+      ? '<button type="button" class="btn btn-sm" id="btnWhatIfStagePush" disabled title="Consolidation preview references a proposed GV_* alias; create the alias on OPNsense before staging a live push">Stage Push (alias required)</button>'
+      : '<button type="button" class="btn btn-sm" id="btnWhatIfStagePush" data-action="whatif-stage-push">Stage OPNsense Push</button>';
+  const exportBtn = !pMeta.xmlWrite
+    ? `<button type="button" class="btn btn-sm" id="btnWhatIfExportXml" disabled title="${escHtml(pMeta.label)} snapshots are read-only for XML write-back; only OPNsense/pfSense config.xml supports patched XML export">Export Patched XML (read-only)</button>`
+    : BUNDLE && BUNDLE.has_raw_xml && !hasExtraAlias
+      ? '<button type="button" class="btn btn-sm" id="btnWhatIfExportXml" data-action="export-xml">Export Patched XML</button>'
+      : hasExtraAlias
+        ? '<button type="button" class="btn btn-sm" id="btnWhatIfExportXml" disabled title="Consolidation preview adds a proposed alias; create the alias on OPNsense/pfSense before applying">Export XML (alias required)</button>'
+        : '<button type="button" class="btn btn-sm" id="btnWhatIfExportXml" disabled title="Upload a config.xml backup to enable XML export">Export XML (no raw XML)</button>';
+  const consNoteHtml = WHATIF_CONSOLIDATION_NOTE
+    ? `<div class="mono text-accent" style="font-size:11px;">${escHtml(WHATIF_CONSOLIDATION_NOTE)}</div>`
+    : '';
   if (!WHATIF_DELTA) {
-    ban.innerHTML = `<div style="font-size:12px;"><strong class="text-vpn" style="font-weight:600;">WHAT-IF SANDBOX</strong> — Toggle, reorder, or remove rules in memory to preview impact.</div>
-      <div class="subbar-group">${exportBtn}<button type="button" class="btn btn-sm" data-action="reset-whatif">Reset</button></div>`;
+    const baseAsrt = BUNDLE?.assertion_report;
+    const asrtHint =
+      baseAsrt && baseAsrt.total > 0
+        ? ` <span class="badge ${baseAsrt.failed > 0 ? 'b-block' : 'b-pass'}">Assertions: ${baseAsrt.passed}/${baseAsrt.total} PASS</span>`
+        : '';
+    ban.innerHTML = `<div style="font-size:12px;"><strong class="text-vpn" style="font-weight:600;">WHAT-IF SANDBOX</strong> ${readOnlyBadge} — Create, edit, toggle, reorder, or remove rules in memory to preview impact.${asrtHint}</div>
+      <div class="subbar-group">${newRuleBtn}${stagePushBtn}${exportBtn}<button type="button" class="btn btn-sm" data-action="reset-whatif">Reset</button></div>`;
     return;
   }
   const d = WHATIF_DELTA;
@@ -1352,14 +2998,62 @@ function renderWhatIfBanner() {
   const matTxt = d.matrix_deltas.length
     ? d.matrix_deltas.slice(0, 3).map((m) => `${zoneShort(m.src_zone)}→${zoneShort(m.dst_zone)}: ${m.before}→${m.after}`).join(' · ')
     : 'No matrix cells flipped';
-  ban.innerHTML = `<div class="mono" style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; font-size:11.5px;">
-    <strong class="text-vpn" style="font-weight:600;">DELTA</strong>
-    <span>Score: ${d.score_before} → <strong class="${diffCls}" style="font-weight:600;">${d.score_after} (${diff >= 0 ? '+' : ''}${diff})</strong></span>
-    <span class="text-allow">Resolved: ${d.findings_resolved.length}</span>
-    <span class="text-block">Added: ${d.findings_added.length}</span>
-    <span class="text-cobalt">${escHtml(matTxt)}</span>
+  const regs = d.assertion_regressions || [];
+  const fixes = d.assertion_fixes || [];
+  const asrtAfter = d.assertions_after || { total: 0, passed: 0, failed: 0 };
+  const asrtBadge =
+    asrtAfter.total > 0
+      ? `<span class="badge ${regs.length > 0 ? 'b-regression' : asrtAfter.failed > 0 ? 'b-block' : 'b-pass'}">Assertions: ${asrtAfter.passed}/${asrtAfter.total} PASS${regs.length > 0 ? ` (${regs.length} REGRESSION${regs.length === 1 ? '' : 'S'})` : ''}</span>`
+      : '';
+  const fixBadge =
+    fixes.length > 0
+      ? `<span class="badge b-fixed">+${fixes.length} FIXED</span>`
+      : '';
+  const expDelta = d.exposure_delta;
+  let expBadge = '';
+  if (expDelta) {
+    const newCrit = (expDelta.new_critical_or_high || []).length;
+    const beforeAct = expDelta.before?.active_paths ?? 0;
+    const afterAct = expDelta.after?.active_paths ?? 0;
+    const expCls = newCrit > 0 ? 'b-regression' : afterAct < beforeAct ? 'b-pass' : 'b-info';
+    expBadge = `<span class="badge ${expCls}">Exposure: ${beforeAct}→${afterAct}${newCrit > 0 ? ` (+${newCrit} CRIT/HIGH)` : ''}</span>`;
+  }
+  const regChips = regs.length
+    ? `<div class="whatif-reg-strip">${regs
+        .slice(0, 3)
+        .map(
+          (r) =>
+            `<button type="button" class="whatif-reg-chip" data-focus-assertion="${escHtml(r.assertion_id)}" title="Click to inspect regressed assertion">PASS → FAIL: ${escHtml(r.name)}</button>`,
+        )
+        .join('')}${regs.length > 3 ? `<span class="badge b-block">+${regs.length - 3} more</span>` : ''}</div>`
+    : '';
+  ban.innerHTML = `<div style="display:flex; flex-direction:column; gap:6px; min-width:0;">
+    ${consNoteHtml}
+    <div class="mono" style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; font-size:11.5px;">
+      <strong class="text-vpn" style="font-weight:600;">DELTA</strong>
+      ${readOnlyBadge}
+      <span>Score: ${d.score_before} → <strong class="${diffCls}" style="font-weight:600;">${d.score_after} (${diff >= 0 ? '+' : ''}${diff})</strong></span>
+      <span class="text-allow">Resolved: ${d.findings_resolved.length}</span>
+      <span class="text-block">Added: ${d.findings_added.length}</span>
+      <span class="text-cobalt">${escHtml(matTxt)}</span>
+      ${expBadge}
+      ${asrtBadge}
+      ${fixBadge}
+    </div>
+    ${regChips}
   </div>
-  <div class="subbar-group">${exportBtn}<button type="button" class="btn btn-sm" data-action="reset-whatif">Reset</button></div>`;
+  <div class="subbar-group">${newRuleBtn}${stagePushBtn}${exportBtn}<button type="button" class="btn btn-sm" data-action="reset-whatif">Reset</button></div>`;
+}
+
+function setDecayFilter(mode, btn) {
+  DECAY_FILTER = mode || 'all';
+  document.querySelectorAll('#decayFilterGroup .pill').forEach((p) => {
+    const active = p.getAttribute('data-decay-filter') === DECAY_FILTER;
+    p.classList.toggle('active', active);
+    p.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  if (btn) btn.classList.add('active');
+  renderRules();
 }
 
 function togglePruneMode() {
@@ -1370,15 +3064,289 @@ function togglePruneMode() {
   ban.classList.toggle('hidden', !PRUNE_ONLY);
   if (PRUNE_ONLY) {
     const pruneIds = getPruneRuleIds();
-    ban.innerHTML = `<span><strong class="text-warn" style="font-weight:600;">Safe-to-Prune:</strong> ${pruneIds.size} shadowed, duplicate, disabled, or zero-hit rules.</span>
+    const zeroCount = (BUNDLE.rule_activity || []).filter((a) => a.status === 'zero_hit').length;
+    const consCount = (BUNDLE.consolidations || []).length;
+    ban.innerHTML = `<span><strong class="text-warn" style="font-weight:600;">Safe-to-Prune:</strong> ${pruneIds.size} shadowed, duplicate, disabled, or zero-hit rules${zeroCount ? ` (${zeroCount} live zero-hit)` : ''}${consCount ? ` · ${consCount} consolidation ${consCount === 1 ? 'suggestion' : 'suggestions'}` : ''}.</span>
       <button type="button" class="btn btn-sm" id="btnCopyPrune" data-action="copy-prune">Copy Cleanup Checklist</button>`;
   }
+  renderConsolidations();
   renderRules();
 }
 
 function getPruneRuleIds() {
   const codes = new Set(['SHADOWED_RULE', 'DUPLICATE_RULE', 'DISABLED_RULE', 'ZERO_HIT_RULE']);
-  return new Set((BUNDLE?.audit?.findings || []).filter((f) => codes.has(f.code)).map((f) => f.rule_id));
+  const ids = new Set((BUNDLE?.audit?.findings || []).filter((f) => codes.has(f.code)).map((f) => f.rule_id));
+  (BUNDLE?.rule_activity || []).forEach((a) => {
+    if (a.status === 'zero_hit') ids.add(a.rule_id);
+  });
+  return ids;
+}
+
+function renderConsolidations() {
+  const panel = document.getElementById('consolidationPanel');
+  if (!panel || !BUNDLE) return;
+  const list = BUNDLE.consolidations || [];
+  if (!list.length) {
+    panel.classList.add('hidden');
+    panel.innerHTML = '';
+    return;
+  }
+  panel.classList.remove('hidden');
+  const totalSaved = list.reduce((acc, c) => acc + (c.rules_saved || 0), 0);
+  panel.innerHTML = `
+    <div class="assertions-hdr">
+      <div class="subbar-group">
+        <h2 class="insp-sec" style="margin:0;">Rule Consolidation Suggestions</h2>
+        <span class="badge b-info">${list.length} ${list.length === 1 ? 'group' : 'groups'} · saves ${totalSaved} ${totalSaved === 1 ? 'rule' : 'rules'}</span>
+      </div>
+      <span class="text-muted" style="font-size:11px;">Safe merges verified against intervening conflicting rules</span>
+    </div>
+    <div class="cons-grid">
+      ${list
+        .map((c) => {
+          const orders = (c.rule_orders || []).map((o) => `#${o}`).join(', ');
+          const kindLbl = c.kind === 'port_merge' ? 'Port Merge' : c.kind === 'src_host_merge' ? 'Source Host Merge' : 'Dest Host Merge';
+          return `<div class="cons-card">
+            <div class="cons-card-hdr">
+              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                <span class="badge b-${escHtml(c.action)}">${escHtml(c.action)}</span>
+                <span class="chip">${escHtml(kindLbl)}</span>
+                <span class="mono" style="font-weight:600;">${escHtml(zoneShort(c.interface))} (${escHtml(orders)})</span>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" data-preview-consolidation="${escHtml(c.id)}">Preview in What-If</button>
+            </div>
+            <div style="font-size:11.5px; color:var(--text-secondary);">${escHtml(c.summary)}</div>
+            <div class="mono text-muted" style="font-size:10.5px;">Proposed alias: <strong class="text-accent">${escHtml(c.proposed_alias.name)}</strong> [${escHtml(c.proposed_alias.alias_type)}] = ${escHtml(c.proposed_alias.values.join(', '))}</div>
+          </div>`;
+        })
+        .join('')}
+    </div>`;
+}
+
+function toggleExposurePanel(forceShow = null) {
+  EXPOSURE_OPEN = forceShow !== null ? !!forceShow : !EXPOSURE_OPEN;
+  const panel = document.getElementById('exposurePanel');
+  const btn = document.getElementById('btnExposureBoard');
+  if (panel) panel.classList.toggle('hidden', !EXPOSURE_OPEN);
+  if (btn) {
+    btn.classList.toggle('btn-primary', EXPOSURE_OPEN);
+    btn.setAttribute('aria-expanded', EXPOSURE_OPEN ? 'true' : 'false');
+  }
+  if (EXPOSURE_OPEN) renderExposureBoard();
+}
+
+function setExposureTierFilter(tier) {
+  EXPOSURE_TIER_FILTER = tier || 'all';
+  renderExposureBoard();
+}
+
+function renderExposureBoard() {
+  const panel = document.getElementById('exposurePanel');
+  const badge = document.getElementById('exposureBtnBadge');
+  if (!BUNDLE?.exposure) return;
+  const b = BUNDLE.exposure;
+  const s = b.summary || {};
+  if (badge) {
+    const hiCrit = (s.critical || 0) + (s.high || 0);
+    badge.textContent = String(s.active_paths ?? b.paths.length);
+    badge.className = `badge ${s.critical > 0 ? 'b-block' : hiCrit > 0 ? 'b-medium' : 'b-pass'}`;
+  }
+  if (!panel || !EXPOSURE_OPEN) return;
+
+  const filtered = (b.paths || []).filter((p) => {
+    if (EXPOSURE_TIER_FILTER !== 'all' && p.risk_tier !== EXPOSURE_TIER_FILTER) return false;
+    return true;
+  });
+
+  const tierPills = ['all', 'critical', 'high', 'medium', 'low']
+    .map((t) => `<button type="button" class="pill ${EXPOSURE_TIER_FILTER === t ? 'active' : ''}" data-exposure-tier="${t}" aria-pressed="${EXPOSURE_TIER_FILTER === t ? 'true' : 'false'}">${t === 'all' ? 'All' : t.toUpperCase()}</button>`)
+    .join('');
+
+  const natNote = s.nat_data_available === false
+    ? '<span class="chip text-warn">API snapshot: NAT forwards unavailable (showing WAN filter pass rules)</span>'
+    : '';
+
+  const rowsHtml = filtered.length
+    ? filtered
+        .map((p) => {
+          const tierCls = p.risk_tier === 'critical' ? 'b-block' : p.risk_tier === 'high' ? 'b-medium' : p.risk_tier === 'medium' ? 'b-info' : 'b-pass';
+          const hostsHtml = (p.target_hosts || [])
+            .map((h) => `<span class="host-badge" title="${escHtml(h.hostname)}${h.domain ? '.' + escHtml(h.domain) : ''} (${escHtml(h.source)})">${escHtml(h.hostname)}</span>`)
+            .join('');
+          const riskyHtml = (p.high_risk_ports || [])
+            .slice(0, 5)
+            .map((hp) => `<span class="badge ${hp.severity === 'critical' ? 'b-block' : 'b-medium'}">${escHtml(hp.port)}/${escHtml(hp.service)}</span>`)
+            .join(' ');
+          const geoBadge = p.geoip_protected
+            ? `<span class="badge b-pass">Geo-IP ${escHtml(p.geoip_mode || 'guard')}</span>`
+            : '<span class="chip text-muted">No Geo-IP</span>';
+          const logBadge = p.log_enabled
+            ? '<span class="badge b-pass">Logged</span>'
+            : '<span class="badge b-medium">Unlogged</span>';
+          const statusBadge = !p.filter_permitted
+            ? '<span class="chip text-muted">Unpermitted NAT / Shadowed</span>'
+            : '';
+          const kindChip = p.kind === 'nat_forward' ? 'NAT RDR' : 'WAN Pass';
+          const inspectBtn = p.rule_id
+            ? `<button type="button" class="btn btn-sm" data-jump-rule="${escHtml(p.rule_id)}">Inspect Rule</button>`
+            : '';
+          return `<div class="exposure-row tier-${escHtml(p.risk_tier)}">
+            <div style="flex:1; min-width:0; display:flex; flex-direction:column; gap:4px;">
+              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                <span class="badge ${tierCls}">${escHtml(p.risk_tier)}</span>
+                <span class="chip">${escHtml(kindChip)}</span>
+                <strong class="mono">${escHtml(zoneShort(p.interface))}:${escHtml(p.external_port)} (${escHtml(p.protocol)}) → ${escHtml(p.target)}${p.target_port ? ':' + escHtml(p.target_port) : ''}</strong>
+                ${hostsHtml}
+                ${statusBadge}
+              </div>
+              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:11px;">
+                <span class="mono text-muted">Src: ${escHtml(p.source)}</span>
+                ${logBadge}
+                ${geoBadge}
+                ${riskyHtml}
+              </div>
+              <div class="text-muted" style="font-size:11px;">${escHtml(p.description)}${p.reasons?.length ? ' — ' + escHtml(p.reasons.slice(0, 2).join('; ')) : ''}</div>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-exposure-trace="${escHtml(p.id)}">Trace Packet</button>
+              ${inspectBtn}
+            </div>
+          </div>`;
+        })
+        .join('')
+    : '<div class="text-muted" style="font-size:12px; padding:8px 0;">No external exposure paths match the selected risk tier.</div>';
+
+  panel.innerHTML = `
+    <div class="assertions-hdr">
+      <div class="subbar-group">
+        <h2 class="insp-sec" style="margin:0;">External Exposure Board</h2>
+        <div class="exposure-kpi-strip mono">
+          <span class="badge b-block">Critical: ${s.critical || 0}</span>
+          <span class="badge b-medium">High: ${s.high || 0}</span>
+          <span class="badge b-info">Medium: ${s.medium || 0}</span>
+          <span class="badge b-pass">Low: ${s.low || 0}</span>
+          <span class="chip">Geo-IP: ${s.geoip_protected_count || 0}/${s.active_paths || 0}</span>
+          <span class="chip">Unlogged: ${s.unlogged_count || 0}</span>
+          ${natNote}
+        </div>
+      </div>
+      <div class="subbar-group">
+        <div class="pill-group" role="group" aria-label="Filter exposure risk tier">${tierPills}</div>
+        <button type="button" class="btn btn-icon-sm" data-action="toggle-exposure" aria-label="Close exposure board">×</button>
+      </div>
+    </div>
+    <div class="exposure-list">${rowsHtml}</div>`;
+}
+
+function prefillSimFromExposure(pathId) {
+  const p = (BUNDLE?.exposure?.paths || []).find((x) => x.id === pathId);
+  if (!p) return;
+  SIM_INITIALIZED = true;
+  switchTabByName('sim');
+  const iface = p.interface.split(',')[0].trim();
+  if (zoneObj(iface)) document.getElementById('simIface').value = iface;
+  const srcIp = /^\d+\./.test(p.source) ? p.source.split('/')[0] : '198.51.100.25';
+  const wanObj = zoneObj(iface);
+  const dstIp = p.kind === 'nat_forward'
+    ? (wanObj?.ip_address || sampleIpForZone(iface))
+    : (/^\d+\./.test(p.target) ? p.target.split('/')[0] : (wanObj?.ip_address || sampleIpForZone(iface)));
+  const portMatch = String(p.external_port || '').match(/\d+/);
+  const port = portMatch ? Number(portMatch[0]) : 443;
+  const proto = p.protocol === 'udp' || p.protocol === 'icmp' ? p.protocol : 'tcp';
+  document.getElementById('simSrc').value = srcIp;
+  document.getElementById('simDst').value = dstIp;
+  document.getElementById('simProto').value = proto;
+  document.getElementById('simPort').value = proto === 'icmp' ? '' : String(port);
+  syncSimHostHints();
+  runSim();
+}
+
+// ---- Host Directory Drawer & Import ----
+function openHostDirDrawer() {
+  renderHostDirList();
+  openModal('hostDirDialog');
+}
+
+function renderHostDirList() {
+  const listEl = document.getElementById('hostDirList');
+  const sumEl = document.getElementById('hostDirSummary');
+  if (!listEl) return;
+  const q = (document.getElementById('hostDirSearch')?.value || '').trim().toLowerCase();
+  const all = [...HOST_MAP.values()].sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }));
+  const filtered = all.filter((h) => {
+    if (!q) return true;
+    return `${h.ip} ${h.hostname} ${h.domain} ${h.source} ${h.mac || ''} ${h.notes || ''}`.toLowerCase().includes(q);
+  });
+  if (sumEl) {
+    sumEl.textContent = `${filtered.length}/${all.length} hosts (${PERSISTED_HOST_IPS.size} persisted)`;
+  }
+  listEl.innerHTML = filtered
+    .map((h) => {
+      const canDelete = PERSISTED_HOST_IPS.has(normalizeHostIp(h.ip));
+      return `<div class="host-dir-row mono">
+        <div style="min-width:0;">
+          <div><strong>${escHtml(h.hostname)}</strong>${h.domain ? `<span class="text-muted">.${escHtml(h.domain)}</span>` : ''} <span class="text-accent">${escHtml(h.ip)}</span> <span class="chip">${escHtml(h.source)}</span></div>
+          ${h.mac || h.notes ? `<div class="text-muted" style="font-size:10.5px;">${h.mac ? `MAC: ${escHtml(h.mac)}` : ''}${h.mac && h.notes ? ' · ' : ''}${h.notes ? escHtml(h.notes) : ''}</div>` : ''}
+        </div>
+        ${canDelete ? `<button type="button" class="btn btn-sm btn-danger" data-delete-host="${escHtml(h.ip)}">Delete</button>` : '<span class="text-muted" style="font-size:10px;">from snapshot</span>'}
+      </div>`;
+    })
+    .join('') || '<div class="text-muted" style="font-size:12px; padding:10px 0;">No host records yet. Import JSON, Pi-hole/DHCP export, or Tailscale status --json below.</div>';
+}
+
+async function submitHostImport(ev) {
+  ev.preventDefault();
+  const errEl = document.getElementById('hostImportErr');
+  const btn = document.getElementById('btnHostImportSubmit');
+  const raw = document.getElementById('hostImportJson')?.value?.trim() || '';
+  const mode = document.getElementById('hostImportMode')?.value || 'merge';
+  if (!raw) {
+    errEl.textContent = 'Paste or load a JSON host list first.';
+    return;
+  }
+  errEl.textContent = '';
+  btn.disabled = true;
+  try {
+    const res = await apiFetch(`/api/hosts/import?mode=${encodeURIComponent(mode)}`, {
+      method: 'POST',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: raw,
+    });
+    if (!res.ok) {
+      errEl.textContent = await res.text();
+      return;
+    }
+    const body = await res.json();
+    document.getElementById('hostImportJson').value = '';
+    showToast(`Imported ${body.imported} hosts (${body.format}).`, 'ok');
+    await loadCurrent();
+    renderHostDirList();
+  } catch (err) {
+    errEl.textContent = err?.message || 'Host import failed';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteHostNow(ip, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch(`/api/hosts/${encodeURIComponent(ip)}`, {
+      method: 'DELETE',
+      headers: csrfHeaders(),
+    });
+    if (!res.ok) {
+      showToast(`Delete host failed: ${await res.text()}`, 'error');
+      return;
+    }
+    showToast(`Removed host ${ip}.`, 'ok');
+    await loadCurrent();
+    renderHostDirList();
+  } catch (err) {
+    showToast(`Delete host error: ${err?.message || 'timeout'}`, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function copyPruneChecklist() {
@@ -1420,9 +3388,19 @@ function renderRules() {
   const rules = sourceRules.filter((r) => {
     if (!showAuto && r.automatic) return false;
     if (pruneIds && !pruneIds.has(r.id)) return false;
+    if (DECAY_FILTER !== 'all') {
+      const act = ACTIVITY_MAP.get(r.id);
+      if (!act || act.status !== 'zero_hit') return false;
+      if (DECAY_FILTER !== 'zero') {
+        const minDays = Number(DECAY_FILTER);
+        if (act.decay_days == null || act.decay_days < minDays) return false;
+      }
+    }
     if (ifaceF && !r.interface.toLowerCase().split(',').map((x) => x.trim()).includes(ifaceF)) return false;
     if (q) {
-      const hay = `${r.interface} ${r.src} ${r.dst} ${r.dst_port || ''} ${r.protocol} ${r.description}`.toLowerCase();
+      const srcH = lookupHost(r.src);
+      const dstH = lookupHost(r.dst);
+      const hay = `${r.interface} ${r.src} ${srcH?.display || ''} ${r.dst} ${dstH?.display || ''} ${r.dst_port || ''} ${r.protocol} ${r.description}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1447,21 +3425,46 @@ function renderRules() {
       .map((r) => {
         const pkts = r.stats ? r.stats.packets : null;
         const pct = pkts != null ? Math.min(100, Math.round((pkts / maxPkts) * 100)) : 0;
-        const hitHtml = pkts != null ? `<span class="bar-bg"><span class="bar-fill" style="width:${pct}%"></span></span>${pkts}` : '-';
+        const act = ACTIVITY_MAP.get(r.id);
+        let decayBadge = '';
+        if (act && act.status === 'zero_hit') {
+          const daysNum = act.decay_days != null ? Number(act.decay_days) : null;
+          const checkedNum = Number(act.stat_snapshots_checked || 0);
+          decayBadge = `<span class="decay-badge decay-badge-zero" title="${daysNum != null ? `Zero hits for ${escHtml(daysNum)}d (${escHtml(checkedNum)} snapshots)` : 'Zero hits in current snapshot'}">${daysNum != null ? `${escHtml(daysNum)}d` : '0-hit'}</span>`;
+        } else if (act && act.status === 'low_hit') {
+          decayBadge = '<span class="decay-badge decay-badge-low">low</span>';
+        }
+        const hitHtml = pkts != null
+          ? `<span class="bar-bg"><span class="bar-fill" style="width:${pct}%"></span></span>${pkts}${decayBadge}`
+          : '<span class="text-muted" title="No live rule hit stats in snapshot">-</span>';
         const ifLabel = r.floating ? r.interface.split(',').map((x) => zoneShort(x.trim())).join(', ') : zoneShort(r.interface);
         const portCell = r.dst_port ? renderEndpointCell(r.dst_port, false) : '*';
         const toggleChk = WHATIF_ACTIVE
           ? `<input type="checkbox" ${r.enabled ? 'checked' : ''} data-whatif-toggle="${escHtml(r.id)}" aria-label="Enable rule ${escHtml(r.order)} in sandbox" style="margin-right:6px; vertical-align:middle;" />`
           : '';
-        // Max 3 inline icon buttons + overflow menu for secondary/destructive actions
+        const diffState = whatIfRuleDiffState(r);
+        const diffChip =
+          diffState === 'new'
+            ? '<span class="chip chip-new">NEW</span>'
+            : diffState === 'edited'
+              ? '<span class="chip chip-edited">EDITED</span>'
+              : '';
+        const rowClasses = [
+          r.enabled ? '' : 'rule-disabled',
+          diffState === 'new' ? 'whatif-new-row' : diffState === 'edited' ? 'whatif-edited-row' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        // Inline Edit + Up/Down + Overflow Menu when What-If Sandbox is active
         const actionBtns = WHATIF_ACTIVE
-          ? `<button type="button" class="btn btn-icon-sm" data-whatif-move="${escHtml(r.id)}" data-move-dir="-1" aria-label="Move rule ${escHtml(r.order)} up" title="Move up">↑</button>
+          ? `<button type="button" class="btn btn-sm" data-whatif-edit="${escHtml(r.id)}" aria-label="Edit rule ${escHtml(r.order)}" title="Edit rule fields">Edit</button>
+             <button type="button" class="btn btn-icon-sm" data-whatif-move="${escHtml(r.id)}" data-move-dir="-1" aria-label="Move rule ${escHtml(r.order)} up" title="Move up">↑</button>
              <button type="button" class="btn btn-icon-sm" data-whatif-move="${escHtml(r.id)}" data-move-dir="1" aria-label="Move rule ${escHtml(r.order)} down" title="Move down">↓</button>
              <button type="button" class="btn btn-icon-sm" data-rule-menu="${escHtml(r.id)}" aria-haspopup="menu" aria-expanded="false" aria-label="More actions for rule ${escHtml(r.order)}" title="More actions">⋯</button>`
           : `<button type="button" class="btn btn-sm" data-sim-rule="${escHtml(r.id)}" title="Simulate matching packet">Test</button>`;
 
-        return `<tr id="rule-row-${escHtml(r.id)}" class="${r.enabled ? '' : 'rule-disabled'}">
-          <td data-label="#"><span class="cell-val">${toggleChk}${escHtml(r.order)}${r.floating ? '<span class="chip">FLT</span>' : ''}${r.automatic ? '<span class="chip">AUTO</span>' : ''}</span></td>
+        return `<tr id="rule-row-${escHtml(r.id)}" class="${rowClasses}">
+          <td data-label="#"><span class="cell-val">${toggleChk}${escHtml(r.order)}${diffChip}${r.floating ? '<span class="chip">FLT</span>' : ''}${r.automatic ? '<span class="chip">AUTO</span>' : ''}</span></td>
           <td data-label="Action"><span class="badge b-${escHtml(r.action)}">${escHtml(r.action)}</span></td>
           <td data-label="Zone">${escHtml(ifLabel)}</td>
           <td data-label="Source">${renderEndpointCell(r.src, r.src_not)}</td>
@@ -1482,6 +3485,7 @@ function openRuleOverflowMenu(ruleId, triggerBtn) {
   OPEN_MENU_TRIGGER = triggerBtn;
   triggerBtn.setAttribute('aria-expanded', 'true');
   menu.innerHTML = `
+    <button type="button" class="menu-item" role="menuitem" data-whatif-edit="${escHtml(ruleId)}" data-close-menus="1">Edit Rule Fields</button>
     <button type="button" class="menu-item" role="menuitem" data-sim-rule="${escHtml(ruleId)}" data-close-menus="1">Test Packet</button>
     <button type="button" class="menu-item menu-item-danger" role="menuitem" data-whatif-delete="${escHtml(ruleId)}" data-close-menus="1">Remove from Sandbox</button>
   `;
@@ -1515,6 +3519,14 @@ function jumpToRule(ruleId, shadowId = '') {
     PRUNE_ONLY = false;
     document.getElementById('btnPrune')?.classList.remove('btn-primary');
     document.getElementById('pruneBanner')?.classList.add('hidden');
+  }
+  if (DECAY_FILTER !== 'all') {
+    DECAY_FILTER = 'all';
+    document.querySelectorAll('#decayFilterGroup .pill').forEach((p) => {
+      const active = p.getAttribute('data-decay-filter') === 'all';
+      p.classList.toggle('active', active);
+      p.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
   }
   document.getElementById('ruleSearch').value = '';
   document.getElementById('ruleIfaceFilter').value = '';
@@ -1559,15 +3571,17 @@ function renderAliasNatContent() {
 
   const natHtml =
     s.nat_rules
-      .map(
-        (n) => `<div class="flow-row">
+      .map((n) => {
+        const th = lookupHost(n.target);
+        const thBadge = th ? ` <span class="host-badge" title="${escHtml(th.display)}">${escHtml(th.hostname)}</span>` : '';
+        return `<div class="flow-row">
           <div style="display:flex; justify-content:space-between; margin-bottom:4px; gap:8px;">
-            <strong class="mono">${escHtml(zoneShort(n.interface))}:${escHtml(n.dst_port || '*')} → ${escHtml(n.target)}:${escHtml(n.local_port || '*')}</strong>
+            <strong class="mono">${escHtml(zoneShort(n.interface))}:${escHtml(n.dst_port || '*')} → ${escHtml(n.target)}:${escHtml(n.local_port || '*')}${thBadge}</strong>
             <span class="chip">${escHtml(n.protocol)}</span>
           </div>
           <div class="text-muted" style="font-size:11.5px;">${escHtml(n.description || 'Port forward')}</div>
-        </div>`,
-      )
+        </div>`;
+      })
       .join('') || '<div class="text-muted" style="font-size:12px;">No NAT port-forward rules.</div>';
 
   const natSwimlaneSvg = s.nat_rules.length
@@ -1586,6 +3600,8 @@ function renderAliasNatContent() {
             );
             const fCol = hasFilter ? tok.allow : tok.block;
             const fTxt = hasFilter ? 'FILTER PASS' : 'NO FILTER';
+            const th = lookupHost(n.target);
+            const targetSub = th ? `${th.hostname}${n.description ? ' · ' + n.description : ''}` : (n.description || '');
             return `<g transform="translate(0,${y})">
               <line x1="88" y1="22" x2="585" y2="22" stroke="${fCol}" stroke-opacity="0.55" stroke-width="1.6" stroke-dasharray="4 3"/>
               <rect x="8" y="4" width="82" height="36" rx="6" fill="${tok.nodeBg}" stroke="${tok.vpn}" stroke-width="1"/>
@@ -1600,7 +3616,7 @@ function renderAliasNatContent() {
               <text x="444" y="25" text-anchor="middle" fill="${fCol}" font-size="9.5" font-weight="600" font-family="${escHtml(tok.mono)}">${fTxt}</text>
               <rect x="518" y="4" width="136" height="36" rx="6" fill="${tok.nodeBg}" stroke="${tok.allow}" stroke-width="1"/>
               <text x="586" y="19" text-anchor="middle" fill="${tok.text}" font-size="10" font-weight="600" font-family="${escHtml(tok.mono)}">${escHtml(n.target)}</text>
-              <text x="586" y="33" text-anchor="middle" fill="${tok.muted}" font-size="8.8">${escHtml((n.description || '').slice(0, 22))}</text>
+              <text x="586" y="33" text-anchor="middle" fill="${th ? tok.accent : tok.muted}" font-size="8.8">${escHtml(targetSub.slice(0, 22))}</text>
             </g>`;
           })
           .join('');
@@ -1685,7 +3701,7 @@ function renderSnapshotsTable() {
           <td data-label="ID">#${escHtml(s.id)}</td>
           <td data-label="Client">${escHtml(s.client_name || '-')}</td>
           <td data-label="Hostname">${escHtml(s.hostname)}</td>
-          <td data-label="Platform">${escHtml(s.platform)}</td>
+          <td data-label="Platform"><span class="badge plat-badge ${escHtml(getPlatformMeta(s.platform).cls)}">${escHtml(getPlatformMeta(s.platform).label)}</span></td>
           <td data-label="Source">${escHtml(s.source)}</td>
           <td data-label="Rules">${escHtml(s.rule_count)}</td>
           <td data-label="Captured">${escHtml(s.captured_at.slice(0, 19).replace('T', ' '))}</td>
@@ -1698,22 +3714,47 @@ function renderSnapshotsTable() {
       .join('') || '<tr><td colspan="8" class="text-muted" style="text-align:center; padding:18px;">No snapshots stored.</td></tr>';
 }
 
+function resetSnapshotSessionState() {
+  WHATIF_EVAL_SEQ++;
+  clearWhatIfState();
+  LAST_SIM = null;
+  SIM_INITIALIZED = false;
+  PENDING_ACCEPT = null;
+  PENDING_XML_DOWNLOAD = null;
+  STAGED_PUSH_RESP = null;
+  if (ACTIVE_ROLLBACK) ACTIVE_ROLLBACK.finished = true;
+  stopRollbackTimers();
+  ACTIVE_ROLLBACK = null;
+  EXPOSURE_TIER_FILTER = 'all';
+  PRUNE_ONLY = false;
+  DECAY_FILTER = 'all';
+  const simOut = document.getElementById('simOutput');
+  if (simOut) simOut.innerHTML = '';
+}
+
 async function selectSnap(id, goToTopo = false) {
+  const seq = ++SNAP_SELECT_SEQ;
+  const hdrSel = document.getElementById('hdrSnapSelect');
+  const prevVal = BUNDLE?.snapshot_id != null ? String(BUNDLE.snapshot_id) : '';
   try {
     const res = await apiFetch(`/api/snapshots/${id}/select?profile=${encodeURIComponent(COMPLIANCE_PROFILE)}`, {
       method: 'POST',
       headers: csrfHeaders(),
     });
+    if (seq !== SNAP_SELECT_SEQ) return;
     if (!res.ok) {
+      if (hdrSel) hdrSel.value = prevVal;
       showToast(`Snapshot select failed: ${await res.text()}`, 'error');
       return;
     }
     BUNDLE = await res.json();
-    SIM_INITIALIZED = false;
+    resetSnapshotSessionState();
     renderAll();
     if (goToTopo) switchTabByName('topo');
     showToast(`Loaded snapshot #${id}.`, 'ok', 2200);
   } catch (err) {
+    if (seq !== SNAP_SELECT_SEQ) return;
+    if (hdrSel) hdrSel.value = prevVal;
     showToast(`Snapshot select error: ${err?.message || 'timeout'}`, 'error');
   }
 }
@@ -1882,7 +3923,14 @@ async function deleteTargetNow(id, btn) {
 // ---- Alert Settings ----
 async function openAlertModal() {
   const msg = document.getElementById('alMsg');
+  const saveBtn = document.getElementById('btnSaveAlert');
+  const form = document.getElementById('alertForm');
+  const setAlertDisabled = (dis) => {
+    if (saveBtn) saveBtn.disabled = dis;
+    form?.querySelectorAll('input, select').forEach((el) => { el.disabled = dis; });
+  };
   msg.textContent = '';
+  setAlertDisabled(true);
   openModal('alertDialog');
   try {
     const res = await apiFetch('/api/alerts/config');
@@ -1893,6 +3941,7 @@ async function openAlertModal() {
       document.getElementById('alUrl').value = cfg.webhook_url || '';
       document.getElementById('alDrift').checked = !!cfg.alert_on_drift;
       document.getElementById('alHigh').checked = !!cfg.alert_on_high_finding;
+      setAlertDisabled(false);
     } else {
       msg.className = 'form-err';
       msg.textContent = `Failed loading settings: ${await res.text()}`;
@@ -1967,6 +4016,151 @@ async function testAlertWebhook() {
   }
 }
 
+// ---- Git-Ops Drift Backups ----
+function formatGitOpsTimestamp(iso) {
+  if (!iso) return 'Never';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+  } catch (_) {
+    return iso;
+  }
+}
+
+function renderGitOpsCard(cfg) {
+  if (!cfg) return;
+  const el = (id) => document.getElementById(id);
+  if (el('goEnabled')) el('goEnabled').checked = !!cfg.enabled;
+  if (el('goAutoCommit')) el('goAutoCommit').checked = !!cfg.auto_commit_on_drift;
+  if (el('goAutoPush')) el('goAutoPush').checked = !!cfg.auto_push;
+  if (el('goRepoSubdir')) el('goRepoSubdir').value = cfg.repo_subdir || '';
+  if (el('goBranch')) el('goBranch').value = cfg.branch || 'main';
+  if (el('goAuthorName')) el('goAuthorName').value = cfg.author_name || 'Gateview Git-Ops';
+  if (el('goAuthorEmail')) el('goAuthorEmail').value = cfg.author_email || 'gateview@localhost';
+
+  const pill = el('gitopsStatePill');
+  if (pill) {
+    pill.textContent = cfg.enabled ? (cfg.auto_push ? 'Enabled (Auto-Push)' : 'Enabled (Local)') : 'Disabled';
+    pill.className = `pill-badge ${cfg.enabled ? 'badge-ok' : ''}`;
+  }
+  const shaEl = el('goLastSha');
+  if (shaEl) {
+    const sha = cfg.last_commit_sha || '';
+    shaEl.textContent = sha ? sha.slice(0, 8) : '—';
+    shaEl.title = sha || 'No commits recorded yet';
+  }
+  const atEl = el('goLastAt');
+  if (atEl) {
+    atEl.textContent = formatGitOpsTimestamp(cfg.last_commit_at);
+  }
+  const errEl = el('goLastErr');
+  if (errEl) {
+    if (cfg.last_error) {
+      errEl.textContent = cfg.last_error;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  }
+}
+
+async function loadGitOpsConfig() {
+  try {
+    const res = await apiFetch('/api/gitops/config');
+    if (!res.ok) return;
+    const cfg = await res.json();
+    renderGitOpsCard(cfg);
+  } catch (_) {
+    // Non-fatal on initial load
+  }
+}
+
+async function saveGitOpsConfig(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('btnSaveGitOps');
+  const msg = document.getElementById('goMsg');
+  if (btn) btn.disabled = true;
+  if (msg) { msg.className = 'form-msg'; msg.textContent = 'Saving...'; }
+  const payload = {
+    enabled: !!document.getElementById('goEnabled')?.checked,
+    auto_commit_on_drift: !!document.getElementById('goAutoCommit')?.checked,
+    auto_push: !!document.getElementById('goAutoPush')?.checked,
+    repo_subdir: (document.getElementById('goRepoSubdir')?.value || '').trim(),
+    branch: (document.getElementById('goBranch')?.value || 'main').trim(),
+    author_name: (document.getElementById('goAuthorName')?.value || '').trim(),
+    author_email: (document.getElementById('goAuthorEmail')?.value || '').trim(),
+  };
+  try {
+    const res = await apiFetch('/api/gitops/config', {
+      method: 'PUT',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const saved = await res.json();
+      renderGitOpsCard(saved);
+      if (msg) msg.textContent = 'Git-Ops config saved.';
+      showToast('Git-Ops drift backup settings saved.', 'ok');
+    } else {
+      const errText = await res.text();
+      if (msg) { msg.className = 'form-err'; msg.textContent = errText; }
+      showToast(`Git-Ops config error: ${errText}`, 'error');
+    }
+  } catch (err) {
+    if (msg) { msg.className = 'form-err'; msg.textContent = err?.message || 'timeout'; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runGitOpsNow() {
+  const btn = document.getElementById('btnGitOpsRun');
+  const msg = document.getElementById('goMsg');
+  if (btn) btn.disabled = true;
+  if (msg) { msg.className = 'form-msg'; msg.textContent = 'Writing sanitized snapshot...'; }
+  try {
+    const res = await apiFetch('/api/gitops/run', {
+      method: 'POST',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ reason: 'manual console backup' }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.config) renderGitOpsCard(data.config);
+      const r = data.result || {};
+      const shortSha = r.commit_sha ? ` (${r.commit_sha.slice(0, 8)})` : '';
+      const text = r.committed
+        ? `Committed${shortSha}${r.pushed ? ' and pushed' : ''}.`
+        : (r.message || 'No tracked changes.');
+      if (msg) msg.textContent = text;
+      showToast(text, r.committed ? 'ok' : 'info');
+    } else {
+      const errText = await res.text();
+      if (msg) { msg.className = 'form-err'; msg.textContent = errText; }
+      showToast(`Git-Ops backup failed: ${errText}`, 'error');
+      loadGitOpsConfig();
+    }
+  } catch (err) {
+    if (msg) { msg.className = 'form-err'; msg.textContent = err?.message || 'timeout'; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function logoutSession() {
+  try {
+    await apiFetch('/api/auth/logout', {
+      method: 'POST',
+      headers: csrfHeaders(),
+    });
+  } catch (_) {
+    // Navigate to login regardless
+  }
+  window.location.assign('/login');
+}
+
 // ---- Diff ----
 async function runDiff() {
   const a = document.getElementById('diffA').value;
@@ -2026,12 +4220,15 @@ async function runDiff() {
 async function handleXmlFile(file) {
   const errEl = document.getElementById('uploadErr');
   const input = document.getElementById('xmlFileInput');
-  if (!file) return;
+  const dz = document.getElementById('xmlDropzone');
+  if (!file || UPLOAD_IN_FLIGHT) return;
+  UPLOAD_IN_FLIGHT = true;
+  dz?.setAttribute('aria-busy', 'true');
   errEl.textContent = '';
   try {
-    const xml = await file.text();
+    const configText = await file.text();
     const client = document.getElementById('uploadClientName')?.value?.trim() || '';
-    const jsonPayload = JSON.stringify({ xml, filename: file.name, client_name: client });
+    const jsonPayload = JSON.stringify({ config: configText, filename: file.name, client_name: client });
     const useJson = new TextEncoder().encode(jsonPayload).length <= 32 * 1024 * 1024;
     const reqInit = useJson
       ? {
@@ -2042,26 +4239,28 @@ async function handleXmlFile(file) {
       : {
           method: 'POST',
           headers: csrfHeaders({
-            'Content-Type': 'application/xml',
+            'Content-Type': 'text/plain; charset=utf-8',
             'X-Gateview-Filename': file.name.replace(/[^\x20-\xff]/g, '_'),
             'X-Gateview-Client': client.replace(/[^\x20-\xff]/g, '_'),
           }),
-          body: xml,
+          body: configText,
         };
-    const res = await apiFetch('/api/upload-xml', reqInit, 30000);
+    const res = await apiFetch('/api/upload-config', reqInit, 30000);
     if (!res.ok) {
       errEl.textContent = await res.text();
       return;
     }
     BUNDLE = await res.json();
-    SIM_INITIALIZED = false;
+    resetSnapshotSessionState();
     closeModal('connectDialog');
     renderAll();
     loadSnapshots();
-    showToast(`Uploaded ${file.name}.`, 'ok');
+    showToast(`Uploaded ${file.name} (${getPlatformMeta(BUNDLE.snapshot?.platform).label}).`, 'ok');
   } catch (err) {
     errEl.textContent = `Upload failed: ${err?.message || 'network timeout'}`;
   } finally {
+    UPLOAD_IN_FLIGHT = false;
+    dz?.removeAttribute('aria-busy');
     if (input) input.value = '';
   }
 }
@@ -2092,6 +4291,8 @@ async function connectOpnSense(ev) {
       return;
     }
     BUNDLE = await res.json();
+    clearWhatIfState();
+    LAST_SIM = null;
     SIM_INITIALIZED = false;
     clearConnectCredentials();
     closeModal('connectDialog');
@@ -2160,6 +4361,50 @@ function bindEvents() {
   document.getElementById('acceptRiskForm')?.addEventListener('submit', submitAcceptRisk);
   document.getElementById('addTargetForm')?.addEventListener('submit', submitAddTarget);
   document.getElementById('alertForm')?.addEventListener('submit', saveAlertSettings);
+  document.getElementById('gitopsForm')?.addEventListener('submit', saveGitOpsConfig);
+
+  const authMeta = document.querySelector('meta[name="gateview-auth"]')?.getAttribute('content') || '';
+  if (authMeta.includes('token')) {
+    document.getElementById('btnSignOut')?.classList.remove('hidden');
+  }
+  document.getElementById('assertionForm')?.addEventListener('submit', submitAssertionForm);
+  document.getElementById('assertionImportForm')?.addEventListener('submit', submitAssertionImport);
+  document.getElementById('hostImportForm')?.addEventListener('submit', submitHostImport);
+  document.getElementById('ruleEditorForm')?.addEventListener('submit', submitRuleEditorForm);
+  document.getElementById('reFloating')?.addEventListener('change', syncRuleEditorFloatingState);
+  document.getElementById('pushTargetSelect')?.addEventListener('change', refreshStagedPushPlan);
+  document.getElementById('pushOverrideAck')?.addEventListener('change', updatePushLiveButtonLock);
+  // close listener on stagedPushDialog is handled centrally inside bindDialogs()
+  document.getElementById('hostDirSearch')?.addEventListener('input', debounce(renderHostDirList, 150));
+  document.getElementById('simSrc')?.addEventListener('input', syncSimHostHints);
+  document.getElementById('simDst')?.addEventListener('input', syncSimHostHints);
+  document.getElementById('hostImportFile')?.addEventListener('change', async (ev) => {
+    const input = ev.target;
+    const f = input?.files?.[0];
+    if (!f) return;
+    try {
+      document.getElementById('hostImportJson').value = await f.text();
+      document.getElementById('hostImportErr').textContent = '';
+    } catch (err) {
+      document.getElementById('hostImportErr').textContent = `Failed reading file: ${err?.message || 'error'}`;
+    } finally {
+      input.value = '';
+    }
+  });
+  document.getElementById('asrtProto')?.addEventListener('change', syncAssertionPortState);
+  document.getElementById('asrtImportFile')?.addEventListener('change', async (ev) => {
+    const input = ev.target;
+    const f = input?.files?.[0];
+    if (!f) return;
+    try {
+      document.getElementById('asrtImportJson').value = await f.text();
+      document.getElementById('asrtImportErr').textContent = '';
+    } catch (err) {
+      document.getElementById('asrtImportErr').textContent = `Failed reading file: ${err?.message || 'error'}`;
+    } finally {
+      input.value = '';
+    }
+  });
 
   document.getElementById('btnConfirmXmlDownload')?.addEventListener('click', () => {
     if (PENDING_XML_DOWNLOAD) {
@@ -2348,6 +4593,11 @@ function bindEvents() {
       return;
     }
 
+    const wiEdit = t.closest('[data-whatif-edit]');
+    if (wiEdit) {
+      openRuleEditorModal(wiEdit.getAttribute('data-whatif-edit'));
+      return;
+    }
     const wiMove = t.closest('[data-whatif-move]');
     if (wiMove) {
       whatIfMoveRule(wiMove.getAttribute('data-whatif-move'), Number(wiMove.getAttribute('data-move-dir')));
@@ -2356,6 +4606,17 @@ function bindEvents() {
     const wiDel = t.closest('[data-whatif-delete]');
     if (wiDel) {
       whatIfDeleteRule(wiDel.getAttribute('data-whatif-delete'));
+      return;
+    }
+
+    const asrtEdit = t.closest('[data-assertion-edit]');
+    if (asrtEdit) {
+      openAssertionModal(asrtEdit.getAttribute('data-assertion-edit'));
+      return;
+    }
+    const focusAsrt = t.closest('[data-focus-assertion]');
+    if (focusAsrt) {
+      focusAssertionRow(focusAsrt.getAttribute('data-focus-assertion'));
       return;
     }
 
@@ -2434,6 +4695,17 @@ function bindEvents() {
       return;
     }
 
+    const decayF = t.closest('[data-decay-filter]');
+    if (decayF) { setDecayFilter(decayF.getAttribute('data-decay-filter'), decayF); return; }
+    const prevCons = t.closest('[data-preview-consolidation]');
+    if (prevCons) { previewConsolidationInWhatIf(prevCons.getAttribute('data-preview-consolidation')); return; }
+    const expTier = t.closest('[data-exposure-tier]');
+    if (expTier) { setExposureTierFilter(expTier.getAttribute('data-exposure-tier')); return; }
+    const expTrace = t.closest('[data-exposure-trace]');
+    if (expTrace) { prefillSimFromExposure(expTrace.getAttribute('data-exposure-trace')); return; }
+    const delHost = t.closest('[data-delete-host]');
+    if (delHost) { deleteHostNow(delHost.getAttribute('data-delete-host'), delHost); return; }
+
     // Named actions
     const actEl = t.closest('[data-action]');
     if (actEl) {
@@ -2441,11 +4713,26 @@ function bindEvents() {
       if (a === 'retry-load') loadCurrent();
       else if (a === 'jump-audit') { switchTabByName('rules'); document.getElementById('rulesTopStrip').classList.remove('hidden'); }
       else if (a === 'open-alias-drawer') openAliasNatDrawer();
+      else if (a === 'open-host-drawer') openHostDirDrawer();
+      else if (a === 'toggle-exposure') toggleExposurePanel();
       else if (a === 'export-svg') { closeMenus(); if (typeof exportTopoSvg === 'function') exportTopoSvg(); }
       else if (a === 'export-drawio') { closeMenus(); if (typeof exportTopoDrawio === 'function') exportTopoDrawio(); }
       else if (a === 'topo-fit') fitTopoView();
       else if (a === 'topo-reset') clearTopoFocus();
       else if (a === 'toggle-whatif') toggleWhatIfMode();
+      else if (a === 'whatif-new-rule') openRuleEditorModal(null);
+      else if (a === 'whatif-stage-push') openStagedPushModal();
+      else if (a === 'close-staged-push') closeStagedPushModal();
+      else if (a === 'push-copy-snippet') copyStagedPushSnippet();
+      else if (a === 'push-probe-now') probeStagedPushNow();
+      else if (a === 'push-confirm-now') confirmStagedPushNow();
+      else if (a === 'refresh-push-audit') loadPushAudit();
+      else if (a === 'toggle-assertions') toggleAssertionsPanel();
+      else if (a === 'assertion-add') openAssertionModal();
+      else if (a === 'assertion-run') runAllAssertionsNow();
+      else if (a === 'assertion-import-open') openAssertionImportModal();
+      else if (a === 'assertion-export') exportAssertionsSuite();
+      else if (a === 'save-sim-assertion') saveLastSimAsAssertion();
       else if (a === 'toggle-prune') togglePruneMode();
       else if (a === 'toggle-rules-top') document.getElementById('rulesTopStrip').classList.toggle('hidden');
       else if (a === 'export-xml') exportPatchedXml();
@@ -2455,6 +4742,8 @@ function bindEvents() {
       else if (a === 'open-alerts') openAlertModal();
       else if (a === 'reset-alerts') resetAlertDefaults();
       else if (a === 'test-alert') testAlertWebhook();
+      else if (a === 'gitops-run') runGitOpsNow();
+      else if (a === 'auth-logout') logoutSession();
       else if (a === 'run-diff') runDiff();
       else if (a === 'geo-poll') toggleGeoPoll();
       else if (a === 'geo-spin') toggleGlobeSpin();
@@ -2468,10 +4757,17 @@ function bindEvents() {
     }
   });
 
-  // Delegated change for What-If checkboxes
+  // Delegated change for What-If & Policy Assertion checkboxes
   document.addEventListener('change', (ev) => {
     const chk = ev.target.closest('[data-whatif-toggle]');
-    if (chk) whatIfToggleRule(chk.getAttribute('data-whatif-toggle'));
+    if (chk) {
+      whatIfToggleRule(chk.getAttribute('data-whatif-toggle'));
+      return;
+    }
+    const asrtChk = ev.target.closest('[data-assertion-toggle]');
+    if (asrtChk) {
+      toggleAssertionEnabled(asrtChk.getAttribute('data-assertion-toggle'), !!asrtChk.checked);
+    }
   });
 
   // Arrow-key navigation inside popup menus

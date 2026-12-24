@@ -1,0 +1,31 @@
+# Proxmox VE Cluster / Node Firewall (/etc/pve/firewall/cluster.fw)
+[OPTIONS]
+enable: 1
+policy_in: DROP
+policy_out: ACCEPT
+
+[ALIASES]
+mgmt_jump 10.40.10.15 # Bastion jump host
+backup_srv 10.40.20.40 # Proxmox Backup Server
+cluster_net 10.40.10.0/24 # Corosync and cluster management
+
+[IPSET management_nets]
+10.40.10.0/24 # Primary management subnet
+10.40.99.0/24 # VPN admin range
+
+[IPSET blocklist]
+198.51.100.77 # Blocked scanner (RFC 5737)
+
+[GROUP web_admin]
+IN HTTPS(ACCEPT) -source +management_nets -log nolog # Allow HTTPS UI
+IN PVE(ACCEPT) -source +management_nets -log info # Allow Proxmox 8006 GUI
+
+[RULES]
+IN DROP -source +blocklist -log warning # Drop known scanner IPSet
+GROUP web_admin # Apply web_admin security group
+IN SSH(ACCEPT) -source mgmt_jump -log info # SSH from bastion only
+IN ACCEPT -source cluster_net -p udp -dport 5405:5412 -log nolog # Corosync cluster ring
+IN ACCEPT -source backup_srv -p tcp -dport 8007 -log nolog # Proxmox Backup Server
+|IN ACCEPT -source 10.40.40.0/24 -p tcp -dport 22 -log nolog # Disabled legacy IoT SSH
+OUT ACCEPT -dest 10.40.20.40 -p tcp -dport 8007 -log nolog # Outbound backup sync
+OUT DROP -dest 10.40.40.0/24 -log info # Block outbound to IoT VLAN

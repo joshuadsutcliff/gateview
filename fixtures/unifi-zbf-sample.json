@@ -1,0 +1,249 @@
+{
+  "hostname": "unifi-campus-udm",
+  "site_name": "Campus Branch",
+  "networks": [
+    {
+      "id": "net-wan",
+      "name": "WAN1",
+      "subnet": "198.51.100.2/24",
+      "zone_id": "zone-external",
+      "enabled": true
+    },
+    {
+      "id": "net-corp",
+      "name": "Corporate LAN",
+      "subnet": "10.10.10.1/24",
+      "vlan_id": 10,
+      "zone_id": "zone-internal",
+      "enabled": true
+    },
+    {
+      "id": "net-servers",
+      "name": "App Servers",
+      "subnet": "10.10.20.1/24",
+      "vlan_id": 20,
+      "zone_id": "zone-internal",
+      "enabled": true
+    },
+    {
+      "id": "net-iot",
+      "name": "IoT Devices",
+      "subnet": "10.10.40.1/24",
+      "vlan_id": 40,
+      "zone_id": "zone-iot",
+      "enabled": true
+    },
+    {
+      "id": "net-guest",
+      "name": "Guest WiFi",
+      "subnet": "10.10.50.1/24",
+      "vlan_id": 50,
+      "zone_id": "zone-guest",
+      "enabled": true
+    },
+    {
+      "id": "net-dmz",
+      "name": "DMZ Web",
+      "subnet": "10.10.30.1/24",
+      "vlan_id": 30,
+      "zone_id": "zone-dmz",
+      "enabled": true
+    }
+  ],
+  "zones": [
+    {
+      "id": "zone-external",
+      "name": "External",
+      "network_ids": ["net-wan"]
+    },
+    {
+      "id": "zone-internal",
+      "name": "Internal",
+      "network_ids": ["net-corp", "net-servers"]
+    },
+    {
+      "id": "zone-dmz",
+      "name": "DMZ",
+      "network_ids": ["net-dmz"]
+    },
+    {
+      "id": "zone-iot",
+      "name": "IoT",
+      "network_ids": ["net-iot"]
+    },
+    {
+      "id": "zone-guest",
+      "name": "Guest",
+      "network_ids": ["net-guest"]
+    }
+  ],
+  "firewall_groups": [
+    {
+      "id": "grp-web-ports",
+      "name": "WebPorts",
+      "group_type": "port-group",
+      "group_members": ["80", "443"],
+      "description": "Standard HTTP/HTTPS ports"
+    },
+    {
+      "id": "grp-dns-servers",
+      "name": "InternalDNS",
+      "group_type": "address-group",
+      "group_members": ["10.10.20.53"],
+      "description": "Authoritative internal DNS resolvers"
+    },
+    {
+      "id": "grp-rfc1918",
+      "name": "RFC1918",
+      "group_type": "network-group",
+      "group_members": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
+      "description": "Private address space"
+    }
+  ],
+  "policies": [
+    {
+      "id": "pol-return-auto",
+      "index": 1,
+      "name": "Allow Return Traffic",
+      "enabled": true,
+      "predefined": true,
+      "connection_state_type": "RESPOND_ONLY",
+      "action": "ALLOW",
+      "protocol": "all",
+      "source": { "zone_id": "zone-external" },
+      "destination": { "zone_id": "zone-internal" },
+      "logging": false
+    },
+    {
+      "id": "pol-ext-dmz-https",
+      "index": 10,
+      "name": "Allow External HTTPS to DMZ Reverse Proxy",
+      "enabled": true,
+      "action": "ALLOW",
+      "protocol": "tcp",
+      "source": { "zone_id": "zone-external" },
+      "destination": { "zone_id": "zone-dmz", "ips": ["10.10.30.10"], "port": "443" },
+      "logging": true
+    },
+    {
+      "id": "pol-int-ext-all",
+      "index": 20,
+      "name": "Allow Internal to Internet",
+      "enabled": true,
+      "action": "ALLOW",
+      "protocol": "all",
+      "source": { "zone_id": "zone-internal" },
+      "destination": { "zone_id": "zone-external" },
+      "logging": false
+    },
+    {
+      "id": "pol-int-dmz-web",
+      "index": 30,
+      "name": "Allow Internal to DMZ Web",
+      "enabled": true,
+      "action": "ALLOW",
+      "protocol": "tcp",
+      "source": { "zone_id": "zone-internal" },
+      "destination": { "zone_id": "zone-dmz", "port_group_id": "grp-web-ports" },
+      "logging": false
+    },
+    {
+      "id": "pol-iot-dns",
+      "index": 40,
+      "name": "Allow IoT DNS Queries",
+      "enabled": true,
+      "action": "ALLOW",
+      "protocol": "tcp_udp",
+      "source": { "zone_id": "zone-iot" },
+      "destination": { "zone_id": "zone-internal", "ip_group_id": "grp-dns-servers", "port": "53" },
+      "logging": false
+    },
+    {
+      "id": "pol-iot-block-rfc1918",
+      "index": 50,
+      "name": "Block IoT to Private Networks",
+      "enabled": true,
+      "action": "BLOCK",
+      "protocol": "all",
+      "source": { "zone_id": "zone-iot" },
+      "destination": { "zone_id": "zone-internal", "ip_group_id": "grp-rfc1918" },
+      "logging": true
+    },
+    {
+      "id": "pol-iot-ext-https",
+      "index": 60,
+      "name": "Allow IoT HTTPS Cloud Telemetry",
+      "enabled": true,
+      "action": "ALLOW",
+      "protocol": "tcp",
+      "source": { "zone_id": "zone-iot" },
+      "destination": { "zone_id": "zone-external", "port": "443" },
+      "logging": false
+    },
+    {
+      "id": "pol-guest-block-int",
+      "index": 70,
+      "name": "Block Guest to Internal",
+      "enabled": true,
+      "action": "BLOCK",
+      "protocol": "all",
+      "source": { "zone_id": "zone-guest" },
+      "destination": { "zone_id": "zone-internal" },
+      "logging": true
+    },
+    {
+      "id": "pol-guest-ext-web",
+      "index": 80,
+      "name": "Allow Guest Internet Web",
+      "enabled": true,
+      "action": "ALLOW",
+      "protocol": "tcp",
+      "source": { "zone_id": "zone-guest" },
+      "destination": { "zone_id": "zone-external", "port_group_id": "grp-web-ports" },
+      "logging": false
+    },
+    {
+      "id": "pol-legacy-disabled",
+      "index": 90,
+      "name": "Legacy Test Rule (Disabled)",
+      "enabled": false,
+      "action": "ALLOW",
+      "protocol": "tcp",
+      "source": { "zone_id": "zone-iot" },
+      "destination": { "zone_id": "zone-dmz", "port": "8080" },
+      "logging": false
+    }
+  ],
+  "port_forwards": [
+    {
+      "id": "pf-https-proxy",
+      "name": "DMZ HTTPS Reverse Proxy",
+      "enabled": true,
+      "proto": "tcp",
+      "src": "any",
+      "dst_port": "443",
+      "fwd": "10.10.30.10",
+      "fwd_port": "443"
+    }
+  ],
+  "clients": [
+    {
+      "hostname": "proxy01.campus.local",
+      "fixed_ip": "10.10.30.10",
+      "mac": "02:00:5e:10:30:10",
+      "note": "DMZ Ingress Nginx"
+    },
+    {
+      "hostname": "dns01.campus.local",
+      "fixed_ip": "10.10.20.53",
+      "mac": "02:00:5e:10:20:53",
+      "note": "Internal Recursive Resolver"
+    },
+    {
+      "hostname": "thermostat01",
+      "fixed_ip": "10.10.40.25",
+      "mac": "02:00:5e:10:40:25",
+      "note": "HVAC Sensor"
+    }
+  ]
+}

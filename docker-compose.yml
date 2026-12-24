@@ -1,0 +1,43 @@
+services:
+  gateview:
+    build: .
+    image: gateview:local
+    container_name: gateview
+    restart: unless-stopped
+    # Bind loopback on the host by default (use Tailscale Serve, Caddy, or Traefik to expose).
+    # For direct Tailscale binding, replace 127.0.0.1 with your Tailscale IP (e.g. 100.x.y.z:8787:8787).
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      # Optional when authenticating solely via GATEVIEW_TRUST_PROXY_USER_HEADER.
+      # When set, 16+ random chars are recommended (shorter tokens emit a startup warning). Generate with: openssl rand -hex 24
+      GATEVIEW_AUTH_TOKEN: "${GATEVIEW_AUTH_TOKEN:-}"
+      # Optional: trust an authenticated reverse-proxy user header instead of (or alongside) GATEVIEW_AUTH_TOKEN.
+      # Example for Tailscale Serve: Tailscale-User-Login (proxy MUST strip client-supplied copies).
+      # GATEVIEW_TRUST_PROXY_USER_HEADER: "Tailscale-User-Login"
+      # Optional: comma-separated trusted proxy IPs/CIDRs (defaults to loopback only when unset).
+      # When Tailscale Serve/Caddy runs on the host and reaches Docker via bridge networking, set your bridge CIDR (e.g. "172.16.0.0/12").
+      # GATEVIEW_TRUSTED_PROXY_IPS: "127.0.0.1,::1"
+      # Optional: force Secure flag on session cookies when behind HTTPS reverse proxy.
+      # GATEVIEW_COOKIE_SECURE: "1"
+      # Optional: seed initial live OPNsense target on first boot.
+      # GATEVIEW_OPNSENSE_URL: "https://10.0.0.1"
+      # GATEVIEW_API_KEY_FILE: "/home/gateview/.config/gateview/opnsense-apikey.txt"
+      TMPDIR: "/tmp"
+      SQLITE_TMPDIR: "/tmp"
+    volumes:
+      - gateview_data:/data
+      - gateview_gitops:/gitops
+      # Read-only mount for OPNsense API key files and optional GeoLite2-Country.mmdb (chown 10001:10001 on host).
+      - ./config:/home/gateview/.config/gateview:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  gateview_data:
+  gateview_gitops:

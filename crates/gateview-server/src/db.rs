@@ -1,11 +1,14 @@
 use chrono::Utc;
+use pf_core::assertions::{ExpectedAction, PolicyAssertion};
+use pf_core::hosts::{HostRecord, HostSource, normalize_ip, validate_host_record};
 use pf_core::model::{FirewallSnapshot, RiskAcceptance};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-const TARGET_SCHEMA_VERSION: i64 = 1;
+const TARGET_SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotSummary {
@@ -47,6 +50,53 @@ pub struct AlertSettings {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitOpsSettings {
+    pub enabled: bool,
+    pub repo_subdir: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub branch: String,
+    pub auto_commit_on_drift: bool,
+    pub auto_push: bool,
+    pub last_commit_sha: Option<String>,
+    pub last_commit_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for GitOpsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repo_subdir: String::new(),
+            author_name: "Gateview Git-Ops".to_string(),
+            author_email: "gateview@localhost".to_string(),
+            branch: "main".to_string(),
+            auto_commit_on_drift: true,
+            auto_push: false,
+            last_commit_sha: None,
+            last_commit_at: None,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushAuditEntry {
+    pub id: i64,
+    pub timestamp: String,
+    pub target_id: Option<i64>,
+    pub target_url: String,
+    pub mode: String,
+    pub ops_summary_json: String,
+    pub assertion_summary: String,
+    pub rollback_revision: Option<String>,
+    pub expires_at: Option<String>,
+    pub base_snapshot_id: Option<i64>,
+    pub detail: String,
+    pub updated_at: String,
+}
+
 impl Default for AlertSettings {
     fn default() -> Self {
         Self {
@@ -64,7 +114,8 @@ pub struct SnapshotDb {
 }
 
 impl SnapshotDb {
-    pub fn open_default() -> Result<Self, String> {
+    /// Returns the default SQLite path without creating any directories.
+    pub fn default_db_path() -> PathBuf {
         let dir = if let Ok(custom) = std::env::var("GATEVIEW_DATA_DIR") {
             PathBuf::from(custom)
         } else {
@@ -73,9 +124,35 @@ impl SnapshotDb {
                 .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
             PathBuf::from(home).join(".local").join("share").join("gateview")
         };
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating db dir: {e}"))?;
-        let db_path = dir.join("gateview.db");
+        dir.join("gateview.db")
+    }
+
+    pub fn open_default() -> Result<Self, String> {
+        let db_path = Self::default_db_path();
         Self::open_at(&db_path)
+    }
+
+    pub fn open_read_only_default_if_exists() -> Result<Option<Self>, String> {
+        let db_path = Self::default_db_path();
+        Self::open_read_only_at(&db_path)
+    }
+
+    /// Opens an existing SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
+    /// Returns `Ok(None)` when the file does not exist and never creates files, directories, or migrations.
+    pub fn open_read_only_at(db_path: &Path) -> Result<Option<Self>, String> {
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("SQLite read-only open failed ({}): {e}", db_path.display()))?;
+        conn.busy_timeout(Duration::from_millis(2500))
+            .map_err(|e| format!("Failed setting SQLite busy_timeout: {e}"))?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| format!("Failed enabling SQLite query_only mode: {e}"))?;
+        Ok(Some(Self { conn }))
     }
 
     pub fn open_at(db_path: &Path) -> Result<Self, String> {
@@ -85,8 +162,26 @@ impl SnapshotDb {
         }
         let mut conn = Connection::open(db_path)
             .map_err(|e| format!("SQLite open failed ({}): {e}", db_path.display()))?;
+        let _ = conn.busy_timeout(Duration::from_millis(2500));
         init_and_migrate(&mut conn, Some(db_path))?;
         Ok(Self { conn })
+    }
+
+    fn table_exists(&self, table_name: &str) -> Result<bool, String> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+                params![table_name],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(|e| format!("Failed checking table {table_name}: {e}"))?;
+        Ok(found.is_some())
     }
 
     #[cfg(test)]
@@ -144,6 +239,9 @@ impl SnapshotDb {
     }
 
     pub fn list(&self) -> Result<Vec<SnapshotSummary>, String> {
+        if !self.table_exists("snapshots")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self
             .conn
             .prepare(
@@ -173,6 +271,9 @@ impl SnapshotDb {
     }
 
     pub fn get(&self, id: i64) -> Result<Option<FirewallSnapshot>, String> {
+        if !self.table_exists("snapshots")? {
+            return Ok(None);
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT payload_json FROM snapshots WHERE id = ?1")
@@ -193,6 +294,40 @@ impl SnapshotDb {
             .execute("DELETE FROM snapshots WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(affected > 0)
+    }
+
+    /// Loads historical snapshots for a specific firewall hostname ordered newest-first by
+    /// `captured_at` (with `id` tie-breaker). Dedicated query avoids `list()`'s global LIMIT 200.
+    pub fn list_snapshots_for_host(
+        &self,
+        hostname: &str,
+        limit: usize,
+    ) -> Result<Vec<FirewallSnapshot>, String> {
+        if !self.table_exists("snapshots")? {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 500) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT payload_json FROM snapshots
+                 WHERE LOWER(hostname) = LOWER(?1)
+                 ORDER BY captured_at DESC, id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![hostname.trim(), lim], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(json) = r
+                && let Ok(snap) = serde_json::from_str::<FirewallSnapshot>(&json)
+            {
+                out.push(snap);
+            }
+        }
+        Ok(out)
     }
 
     // ---- Fleet Targets ----
@@ -315,6 +450,9 @@ impl SnapshotDb {
 
     // ---- Risk Acceptances ----
     pub fn list_acceptances(&self) -> Result<Vec<RiskAcceptance>, String> {
+        if !self.table_exists("risk_acceptances")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self
             .conn
             .prepare(
@@ -446,6 +584,546 @@ impl SnapshotDb {
         }
         Ok(())
     }
+
+    // ---- Policy Assertions (Intent Tests) ----
+    pub fn list_assertions(&self) -> Result<Vec<PolicyAssertion>, String> {
+        if !self.table_exists("policy_assertions")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, src_zone, src_ip, dst_ip, protocol, dst_port, expected_action, enabled, notes
+                 FROM policy_assertions ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let action_str: String = row.get(7)?;
+                let port_opt: Option<i64> = row.get(6)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    port_opt,
+                    action_str,
+                    row.get::<_, i64>(8)? != 0,
+                    row.get::<_, String>(9)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, name, src_zone, src_ip, dst_ip, protocol, port_opt, action_str, enabled, notes) =
+                r.map_err(|e| e.to_string())?;
+            let expected_action = ExpectedAction::from_str_strict(&action_str)?;
+            let dst_port = match port_opt {
+                Some(p) if (1..=65535).contains(&p) => Some(p as u16),
+                Some(other) => return Err(format!("Corrupt dst_port {other} in assertion '{id}'")),
+                None => None,
+            };
+            out.push(PolicyAssertion {
+                id,
+                name,
+                src_zone,
+                src_ip,
+                dst_ip,
+                protocol,
+                dst_port,
+                expected_action,
+                enabled,
+                notes,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_assertion(&self, id: &str) -> Result<Option<PolicyAssertion>, String> {
+        if !self.table_exists("policy_assertions")? {
+            return Ok(None);
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, src_zone, src_ip, dst_ip, protocol, dst_port, expected_action, enabled, notes
+                 FROM policy_assertions WHERE id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![id]).map_err(|e| e.to_string())?;
+        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let action_str: String = row.get(7).map_err(|e| e.to_string())?;
+            let expected_action = ExpectedAction::from_str_strict(&action_str)?;
+            let port_opt: Option<i64> = row.get(6).map_err(|e| e.to_string())?;
+            let dst_port = match port_opt {
+                Some(p) if (1..=65535).contains(&p) => Some(p as u16),
+                Some(other) => return Err(format!("Corrupt dst_port {other} in assertion '{id}'")),
+                None => None,
+            };
+            Ok(Some(PolicyAssertion {
+                id: row.get(0).map_err(|e| e.to_string())?,
+                name: row.get(1).map_err(|e| e.to_string())?,
+                src_zone: row.get(2).map_err(|e| e.to_string())?,
+                src_ip: row.get(3).map_err(|e| e.to_string())?,
+                dst_ip: row.get(4).map_err(|e| e.to_string())?,
+                protocol: row.get(5).map_err(|e| e.to_string())?,
+                dst_port,
+                expected_action,
+                enabled: row.get::<_, i64>(8).map_err(|e| e.to_string())? != 0,
+                notes: row.get(9).map_err(|e| e.to_string())?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn insert_assertion(&self, a: &PolicyAssertion) -> Result<PolicyAssertion, String> {
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO policy_assertions
+                 (id, name, src_zone, src_ip, dst_ip, protocol, dst_port, expected_action, enabled, notes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    a.id,
+                    a.name,
+                    a.src_zone,
+                    a.src_ip,
+                    a.dst_ip,
+                    a.protocol,
+                    a.dst_port.map(i64::from),
+                    a.expected_action.as_str(),
+                    if a.enabled { 1 } else { 0 },
+                    a.notes,
+                    now,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Failed inserting policy assertion: {e}"))?;
+        Ok(a.clone())
+    }
+
+    pub fn update_assertion(&self, id: &str, a: &PolicyAssertion) -> Result<Option<PolicyAssertion>, String> {
+        let now = Utc::now().to_rfc3339();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE policy_assertions
+                 SET name=?1, src_zone=?2, src_ip=?3, dst_ip=?4, protocol=?5, dst_port=?6,
+                     expected_action=?7, enabled=?8, notes=?9, updated_at=?10
+                 WHERE id=?11",
+                params![
+                    a.name,
+                    a.src_zone,
+                    a.src_ip,
+                    a.dst_ip,
+                    a.protocol,
+                    a.dst_port.map(i64::from),
+                    a.expected_action.as_str(),
+                    if a.enabled { 1 } else { 0 },
+                    a.notes,
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| format!("Failed updating policy assertion: {e}"))?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        let mut updated = a.clone();
+        updated.id = id.to_string();
+        Ok(Some(updated))
+    }
+
+    pub fn delete_assertion(&self, id: &str) -> Result<bool, String> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM policy_assertions WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed deleting policy assertion: {e}"))?;
+        Ok(affected > 0)
+    }
+
+    pub fn import_assertions(
+        &mut self,
+        items: &[PolicyAssertion],
+        replace: bool,
+    ) -> Result<usize, String> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Failed starting assertion import transaction: {e}"))?;
+        if replace {
+            tx.execute("DELETE FROM policy_assertions", [])
+                .map_err(|e| format!("Failed clearing existing assertions: {e}"))?;
+        }
+        for a in items {
+            tx.execute(
+                "INSERT INTO policy_assertions
+                 (id, name, src_zone, src_ip, dst_ip, protocol, dst_port, expected_action, enabled, notes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name=excluded.name,
+                   src_zone=excluded.src_zone,
+                   src_ip=excluded.src_ip,
+                   dst_ip=excluded.dst_ip,
+                   protocol=excluded.protocol,
+                   dst_port=excluded.dst_port,
+                   expected_action=excluded.expected_action,
+                   enabled=excluded.enabled,
+                   notes=excluded.notes,
+                   updated_at=excluded.updated_at",
+                params![
+                    a.id,
+                    a.name,
+                    a.src_zone,
+                    a.src_ip,
+                    a.dst_ip,
+                    a.protocol,
+                    a.dst_port.map(i64::from),
+                    a.expected_action.as_str(),
+                    if a.enabled { 1 } else { 0 },
+                    a.notes,
+                    now,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Failed importing assertion '{}': {e}", a.id))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed committing assertion import: {e}"))?;
+        Ok(items.len())
+    }
+
+    // ---- Host Directory (v3) ----
+    pub fn list_hosts(&self) -> Result<Vec<HostRecord>, String> {
+        if !self.table_exists("host_directory")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT ip, hostname, domain, source, mac, notes
+                 FROM host_directory
+                 ORDER BY ip ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (ip, hostname, domain, source_str, mac, notes) = r.map_err(|e| e.to_string())?;
+            let source = HostSource::from_str_strict(&source_str).unwrap_or(HostSource::ImportJson);
+            out.push(HostRecord {
+                ip,
+                hostname,
+                domain,
+                source,
+                mac,
+                notes,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_hosts(&mut self, records: &[HostRecord], replace: bool) -> Result<usize, String> {
+        let now = Utc::now().to_rfc3339();
+        let mut validated = Vec::with_capacity(records.len());
+        for rec in records {
+            validated.push(validate_host_record(rec.clone())?);
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Failed starting host directory transaction: {e}"))?;
+        if replace {
+            tx.execute("DELETE FROM host_directory", [])
+                .map_err(|e| format!("Failed clearing host_directory: {e}"))?;
+        }
+        for rec in &validated {
+            tx.execute(
+                "INSERT INTO host_directory (ip, hostname, domain, source, mac, notes, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(ip) DO UPDATE SET
+                   hostname=excluded.hostname,
+                   domain=excluded.domain,
+                   source=excluded.source,
+                   mac=COALESCE(excluded.mac, host_directory.mac),
+                   notes=excluded.notes,
+                   updated_at=excluded.updated_at",
+                params![
+                    rec.ip,
+                    rec.hostname,
+                    rec.domain,
+                    rec.source.as_str(),
+                    rec.mac,
+                    rec.notes,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Failed upserting host '{}': {e}", rec.ip))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed committing host directory transaction: {e}"))?;
+        Ok(validated.len())
+    }
+
+    pub fn delete_host(&self, ip: &str) -> Result<bool, String> {
+        let norm = normalize_ip(ip).ok_or_else(|| format!("Invalid IP address '{ip}'"))?;
+        let affected = self
+            .conn
+            .execute("DELETE FROM host_directory WHERE ip = ?1", params![norm])
+            .map_err(|e| format!("Failed deleting host '{norm}': {e}"))?;
+        Ok(affected > 0)
+    }
+
+    // ---- Push Audit Log (v4) ----
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_push_audit(
+        &self,
+        target_id: Option<i64>,
+        target_url: &str,
+        mode: &str,
+        ops_summary_json: &str,
+        assertion_summary: &str,
+        rollback_revision: Option<&str>,
+        expires_at: Option<&str>,
+        base_snapshot_id: Option<i64>,
+        detail: &str,
+    ) -> Result<i64, String> {
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO push_audit_log
+                 (timestamp, target_id, target_url, mode, ops_summary_json, assertion_summary,
+                  rollback_revision, expires_at, base_snapshot_id, detail, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    now,
+                    target_id,
+                    target_url.trim(),
+                    mode.trim(),
+                    ops_summary_json,
+                    assertion_summary.trim(),
+                    rollback_revision.map(str::trim).filter(|s| !s.is_empty()),
+                    expires_at.map(str::trim).filter(|s| !s.is_empty()),
+                    base_snapshot_id,
+                    detail.trim(),
+                    now
+                ],
+            )
+            .map_err(|e| format!("Failed inserting push_audit_log row: {e}"))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_push_audit_status(
+        &self,
+        id: i64,
+        mode: &str,
+        rollback_revision: Option<&str>,
+        expires_at: Option<&str>,
+        detail: &str,
+    ) -> Result<bool, String> {
+        let now = Utc::now().to_rfc3339();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE push_audit_log
+                 SET mode = ?1,
+                     rollback_revision = COALESCE(?2, rollback_revision),
+                     expires_at = COALESCE(?3, expires_at),
+                     detail = ?4,
+                     updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    mode.trim(),
+                    rollback_revision.map(str::trim).filter(|s| !s.is_empty()),
+                    expires_at.map(str::trim).filter(|s| !s.is_empty()),
+                    detail.trim(),
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| format!("Failed updating push_audit_log #{id}: {e}"))?;
+        Ok(affected > 0)
+    }
+
+    pub fn list_push_audit(&self, limit: usize) -> Result<Vec<PushAuditEntry>, String> {
+        if !self.table_exists("push_audit_log")? {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 500) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, timestamp, target_id, target_url, mode, ops_summary_json,
+                        assertion_summary, rollback_revision, expires_at, base_snapshot_id,
+                        detail, updated_at
+                 FROM push_audit_log
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("Failed preparing push_audit_log query: {e}"))?;
+        let rows = stmt
+            .query_map(params![lim], |row| {
+                Ok(PushAuditEntry {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    target_id: row.get(2)?,
+                    target_url: row.get(3)?,
+                    mode: row.get(4)?,
+                    ops_summary_json: row.get(5)?,
+                    assertion_summary: row.get(6)?,
+                    rollback_revision: row.get(7)?,
+                    expires_at: row.get(8)?,
+                    base_snapshot_id: row.get(9)?,
+                    detail: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            })
+            .map_err(|e| format!("Failed querying push_audit_log: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Reconciles any unconfirmed `pending` or `applied` push rows left behind by a prior server process.
+    pub fn reconcile_stale_pending_pushes(&self) -> Result<usize, String> {
+        if !self.table_exists("push_audit_log")? {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE push_audit_log
+                 SET mode = 'outcome_unknown',
+                     detail = CASE
+                         WHEN detail = '' THEN 'Unconfirmed push window interrupted by server restart; remote firewall state was not verified.'
+                         ELSE detail || ' [Interrupted by server restart; remote state unverified]'
+                     END,
+                     updated_at = ?1
+                 WHERE mode IN ('pending', 'applied')",
+                params![now],
+            )
+            .map_err(|e| format!("Failed reconciling stale push_audit_log rows: {e}"))?;
+        Ok(affected)
+    }
+
+    // ---- Git-Ops Drift Backup Settings (v5) ----
+    pub fn get_gitops_settings(&self) -> Result<GitOpsSettings, String> {
+        if !self.table_exists("gitops_settings")? {
+            return Ok(GitOpsSettings::default());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT enabled, repo_subdir, author_name, author_email, branch,
+                        auto_commit_on_drift, auto_push, last_commit_sha, last_commit_at, last_error
+                 FROM gitops_settings
+                 WHERE id = 1",
+            )
+            .map_err(|e| format!("Failed preparing gitops_settings query: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("Failed querying gitops_settings: {e}"))?;
+        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            Ok(GitOpsSettings {
+                enabled: row.get::<_, i64>(0).map_err(|e| e.to_string())? != 0,
+                repo_subdir: row.get(1).map_err(|e| e.to_string())?,
+                author_name: row.get(2).map_err(|e| e.to_string())?,
+                author_email: row.get(3).map_err(|e| e.to_string())?,
+                branch: row.get(4).map_err(|e| e.to_string())?,
+                auto_commit_on_drift: row.get::<_, i64>(5).map_err(|e| e.to_string())? != 0,
+                auto_push: row.get::<_, i64>(6).map_err(|e| e.to_string())? != 0,
+                last_commit_sha: row.get(7).map_err(|e| e.to_string())?,
+                last_commit_at: row.get(8).map_err(|e| e.to_string())?,
+                last_error: row.get(9).map_err(|e| e.to_string())?,
+            })
+        } else {
+            Ok(GitOpsSettings::default())
+        }
+    }
+
+    /// Saves user-editable Git-Ops settings while preserving server-managed status fields
+    /// (`last_commit_sha`, `last_commit_at`, `last_error`).
+    pub fn save_gitops_settings(&self, cfg: &GitOpsSettings) -> Result<GitOpsSettings, String> {
+        self.conn
+            .execute(
+                "INSERT INTO gitops_settings
+                 (id, enabled, repo_subdir, author_name, author_email, branch, auto_commit_on_drift, auto_push)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                   enabled=excluded.enabled,
+                   repo_subdir=excluded.repo_subdir,
+                   author_name=excluded.author_name,
+                   author_email=excluded.author_email,
+                   branch=excluded.branch,
+                   auto_commit_on_drift=excluded.auto_commit_on_drift,
+                   auto_push=excluded.auto_push",
+                params![
+                    if cfg.enabled { 1 } else { 0 },
+                    cfg.repo_subdir.trim(),
+                    cfg.author_name.trim(),
+                    cfg.author_email.trim(),
+                    cfg.branch.trim(),
+                    if cfg.auto_commit_on_drift { 1 } else { 0 },
+                    if cfg.auto_push { 1 } else { 0 },
+                ],
+            )
+            .map_err(|e| format!("Failed saving gitops_settings: {e}"))?;
+        self.get_gitops_settings()
+    }
+
+    pub fn update_gitops_run_result(
+        &self,
+        last_commit_sha: Option<&str>,
+        last_commit_at: Option<&str>,
+        last_error: Option<&str>,
+    ) -> Result<GitOpsSettings, String> {
+        let current = self.get_gitops_settings()?;
+        self.conn
+            .execute(
+                "INSERT INTO gitops_settings
+                 (id, enabled, repo_subdir, author_name, author_email, branch,
+                  auto_commit_on_drift, auto_push, last_commit_sha, last_commit_at, last_error)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   last_commit_sha=COALESCE(excluded.last_commit_sha, gitops_settings.last_commit_sha),
+                   last_commit_at=COALESCE(excluded.last_commit_at, gitops_settings.last_commit_at),
+                   last_error=excluded.last_error",
+                params![
+                    if current.enabled { 1 } else { 0 },
+                    current.repo_subdir,
+                    current.author_name,
+                    current.author_email,
+                    current.branch,
+                    if current.auto_commit_on_drift { 1 } else { 0 },
+                    if current.auto_push { 1 } else { 0 },
+                    last_commit_sha.map(str::trim).filter(|s| !s.is_empty()),
+                    last_commit_at.map(str::trim).filter(|s| !s.is_empty()),
+                    last_error.map(str::trim).filter(|s| !s.is_empty()),
+                ],
+            )
+            .map_err(|e| format!("Failed updating gitops run status: {e}"))?;
+        self.get_gitops_settings()
+    }
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, String> {
@@ -498,9 +1176,16 @@ fn init_and_migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(),
                 .and_then(|n| n.to_str())
                 .unwrap_or("gateview.db");
             let backup_path = path.with_file_name(format!("{file_name}.v{current_version}.bak"));
-            let backup_ready = std::fs::metadata(&backup_path)
-                .map(|m| m.is_file() && m.len() > 0)
-                .unwrap_or(false);
+            let backup_ready = match std::fs::symlink_metadata(&backup_path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!(
+                        "Security block: refusing symlink at SQLite backup path '{}'",
+                        backup_path.display()
+                    ));
+                }
+                Ok(m) => m.is_file() && m.len() > 0,
+                Err(_) => false,
+            };
             if !backup_ready {
                 let tmp_path =
                     path.with_file_name(format!("{file_name}.v{current_version}.bak.tmp"));
@@ -523,6 +1208,31 @@ fn init_and_migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(),
                 if let Err(e) = std::fs::rename(&tmp_path, &backup_path) {
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(format!("Failed finalizing SQLite backup file: {e}"));
+                }
+            } else {
+                // Existing non-empty regular file: preserve it untouched, but if it is not a
+                // valid SQLite database (header magic mismatch), write a fresh unique backup so
+                // migration never proceeds without a verified SQLite backup.
+                let mut hdr = [0u8; 16];
+                let is_sqlite = std::fs::File::open(&backup_path)
+                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut hdr))
+                    .is_ok()
+                    && &hdr == b"SQLite format 3\0";
+                if !is_sqlite {
+                    let ts = Utc::now().format("%Y%m%d%H%M%S%3f");
+                    let alt_bak = path.with_file_name(format!("{file_name}.v{current_version}.bak.{ts}"));
+                    let alt_tmp = path.with_file_name(format!("{file_name}.v{current_version}.bak.{ts}.tmp"));
+                    let alt_str = alt_tmp
+                        .to_str()
+                        .ok_or_else(|| "Backup temp path is not valid UTF-8".to_string())?;
+                    if let Err(e) = conn.execute("VACUUM INTO ?1", params![alt_str]) {
+                        let _ = std::fs::remove_file(&alt_tmp);
+                        return Err(format!("Pre-upgrade SQLite backup failed: {e}"));
+                    }
+                    if let Err(e) = std::fs::rename(&alt_tmp, &alt_bak) {
+                        let _ = std::fs::remove_file(&alt_tmp);
+                        return Err(format!("Failed finalizing SQLite backup file: {e}"));
+                    }
                 }
             }
         }
@@ -616,6 +1326,136 @@ fn init_and_migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(),
             .map_err(|e| format!("Failed committing schema migration v1: {e}"))?;
     }
 
+    if current_version < 2 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting schema migration v2: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS policy_assertions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                src_zone TEXT NOT NULL,
+                src_ip TEXT NOT NULL,
+                dst_ip TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                dst_port INTEGER,
+                expected_action TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("SQLite migration v2 DDL failed: {e}"))?;
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![2_i64, "policy_assertions_v2", now],
+        )
+        .map_err(|e| format!("Failed recording schema migration v2: {e}"))?;
+        tx.execute_batch("PRAGMA user_version = 2;")
+            .map_err(|e| format!("Failed updating PRAGMA user_version to 2: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing schema migration v2: {e}"))?;
+    }
+
+    if current_version < 3 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting schema migration v3: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS host_directory (
+                ip TEXT PRIMARY KEY,
+                hostname TEXT NOT NULL,
+                domain TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'import_json',
+                mac TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("SQLite migration v3 DDL failed: {e}"))?;
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![3_i64, "host_directory_v3", now],
+        )
+        .map_err(|e| format!("Failed recording schema migration v3: {e}"))?;
+        tx.execute_batch("PRAGMA user_version = 3;")
+            .map_err(|e| format!("Failed updating PRAGMA user_version to 3: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing schema migration v3: {e}"))?;
+    }
+
+    if current_version < 4 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting schema migration v4: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS push_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                target_id INTEGER,
+                target_url TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                ops_summary_json TEXT NOT NULL,
+                assertion_summary TEXT NOT NULL DEFAULT '',
+                rollback_revision TEXT,
+                expires_at TEXT,
+                base_snapshot_id INTEGER,
+                detail TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("SQLite migration v4 DDL failed: {e}"))?;
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![4_i64, "push_audit_log_v4", now],
+        )
+        .map_err(|e| format!("Failed recording schema migration v4: {e}"))?;
+        tx.execute_batch("PRAGMA user_version = 4;")
+            .map_err(|e| format!("Failed updating PRAGMA user_version to 4: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing schema migration v4: {e}"))?;
+    }
+
+    if current_version < 5 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting schema migration v5: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gitops_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                repo_subdir TEXT NOT NULL DEFAULT '',
+                author_name TEXT NOT NULL DEFAULT 'Gateview Git-Ops',
+                author_email TEXT NOT NULL DEFAULT 'gateview@localhost',
+                branch TEXT NOT NULL DEFAULT 'main',
+                auto_commit_on_drift INTEGER NOT NULL DEFAULT 1,
+                auto_push INTEGER NOT NULL DEFAULT 0,
+                last_commit_sha TEXT,
+                last_commit_at TEXT,
+                last_error TEXT
+            );",
+        )
+        .map_err(|e| format!("SQLite migration v5 DDL failed: {e}"))?;
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![5_i64, "gitops_settings_v5", now],
+        )
+        .map_err(|e| format!("Failed recording schema migration v5: {e}"))?;
+        tx.execute_batch("PRAGMA user_version = 5;")
+            .map_err(|e| format!("Failed updating PRAGMA user_version to 5: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing schema migration v5: {e}"))?;
+    }
+
     Ok(())
 }
 
@@ -652,6 +1492,7 @@ mod tests {
             nat_rules: vec![],
             active_states: None,
             state_limit: None,
+            hosts: vec![],
         }
     }
 
@@ -674,7 +1515,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mig_count, 1);
+        assert_eq!(mig_count, TARGET_SCHEMA_VERSION);
 
         let cols = table_columns(&db.conn, "snapshots").unwrap();
         assert!(cols.contains("client_name"));
@@ -766,14 +1607,16 @@ mod tests {
         );
         drop(upgraded);
 
-        // Idempotent reopen must NOT create a v1 backup or duplicate migration rows.
+        // Idempotent reopen must NOT create a v1/v2/v3 backup or duplicate migration rows.
         let reopened = SnapshotDb::open_at(&db_path).expect("reopen upgraded db");
         assert!(!dir.join("gateview.db.v1.bak").exists());
+        assert!(!dir.join("gateview.db.v2.bak").exists());
+        assert!(!dir.join("gateview.db.v3.bak").exists());
         let mig_count: i64 = reopened
             .conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mig_count, 1);
+        assert_eq!(mig_count, TARGET_SCHEMA_VERSION);
         assert_eq!(reopened.list().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -844,6 +1687,30 @@ mod tests {
         std::fs::write(&bak_path, sentinel).unwrap();
         let _upgraded = SnapshotDb::open_at(&db_path).expect("upgrade skips existing non-empty bak");
         assert_eq!(std::fs::read(&bak_path).unwrap(), sentinel);
+        // Non-SQLite sentinel must also trigger a fresh verified alternate backup!
+        let alt_exists = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("gateview.db.v0.bak.") && !n.ends_with(".tmp")
+            });
+        assert!(alt_exists, "must create alternate SQLite backup when .bak is not SQLite");
+
+        #[cfg(unix)]
+        {
+            let dir_sym = temp_test_dir("bak-symlink");
+            let db_path_sym = dir_sym.join("gateview.db");
+            let target_sym = dir_sym.join("outside-file");
+            create_v0(&db_path_sym);
+            std::fs::write(&target_sym, b"victim").unwrap();
+            std::os::unix::fs::symlink(&target_sym, dir_sym.join("gateview.db.v0.bak")).unwrap();
+            let sym_err = SnapshotDb::open_at(&db_path_sym)
+                .err()
+                .expect("symlink at .bak must fail closed");
+            assert!(sym_err.contains("symlink"), "unexpected err: {sym_err}");
+            let _ = std::fs::remove_dir_all(&dir_sym);
+        }
 
         let dir_err = temp_test_dir("bak-dir");
         let db_path_err = dir_err.join("gateview.db");
@@ -859,5 +1726,576 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir_err);
+    }
+
+    #[test]
+    fn v050_v1_db_creates_v1_backup_and_migrates_to_v2_preserving_data() {
+        let dir = temp_test_dir("v1-to-v2");
+        let db_path = dir.join("gateview.db");
+
+        // Build a realistic v0.5.0 (schema v1) database without policy_assertions.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+                CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_name TEXT NOT NULL DEFAULT '',
+                    hostname TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    rule_count INTEGER NOT NULL,
+                    iface_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    raw_xml TEXT
+                );
+                CREATE TABLE targets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_name TEXT NOT NULL,
+                    site_name TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL,
+                    key_file TEXT NOT NULL,
+                    insecure_tls INTEGER NOT NULL DEFAULT 0,
+                    poll_interval_mins INTEGER NOT NULL DEFAULT 0,
+                    tags TEXT NOT NULL DEFAULT '',
+                    last_sync_at TEXT,
+                    last_snapshot_id INTEGER,
+                    last_score INTEGER,
+                    last_findings INTEGER,
+                    drift_status TEXT NOT NULL DEFAULT 'never',
+                    drift_summary TEXT NOT NULL DEFAULT '',
+                    last_error TEXT
+                );
+                CREATE TABLE risk_acceptances (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    hostname TEXT NOT NULL DEFAULT '',
+                    rule_id TEXT NOT NULL,
+                    finding_code TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    accepted_by TEXT NOT NULL DEFAULT 'admin',
+                    expires_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE alert_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    webhook_url TEXT NOT NULL DEFAULT '',
+                    webhook_type TEXT NOT NULL DEFAULT 'ntfy',
+                    alert_on_drift INTEGER NOT NULL DEFAULT 1,
+                    alert_on_high_finding INTEGER NOT NULL DEFAULT 1,
+                    enabled INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE geoip_blocklist (country_code TEXT PRIMARY KEY);
+                INSERT INTO schema_migrations (version, name, applied_at)
+                VALUES (1, 'initial_schema_v1', '2026-12-22T00:00:00Z');
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            let json = serde_json::to_string(&sample_snapshot()).unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (client_name, hostname, platform, source, captured_at, rule_count, iface_count, payload_json, raw_xml)
+                 VALUES ('Vanguard', 'vanguard-fw', 'opnsense', 'xml:vanguard.xml', '2026-12-22T00:00:00Z', 0, 0, ?1, '<opnsense/>')",
+                params![json],
+            )
+            .unwrap();
+        }
+
+        // First verify read-only open against v1 DB does NOT migrate or fail on missing policy_assertions.
+        {
+            let ro = SnapshotDb::open_read_only_at(&db_path)
+                .expect("read-only open v1")
+                .expect("file exists");
+            assert_eq!(ro.list().unwrap().len(), 1);
+            assert!(ro.list_assertions().unwrap().is_empty());
+            assert!(!dir.join("gateview.db.v1.bak").exists());
+            let ver: i64 = ro
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 1);
+        }
+
+        // Now open read-write to upgrade v1 -> v2.
+        let mut upgraded = SnapshotDb::open_at(&db_path).expect("upgrade v1 -> v2");
+        let bak_path = dir.join("gateview.db.v1.bak");
+        assert!(bak_path.exists(), "v1 -> v2 upgrade must create gateview.db.v1.bak");
+        assert!(std::fs::metadata(&bak_path).unwrap().len() > 0);
+
+        let user_ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, TARGET_SCHEMA_VERSION);
+
+        let snaps = upgraded.list().unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].hostname, "vanguard-fw");
+
+        // CRUD & transactional import on policy_assertions.
+        let a1 = PolicyAssertion {
+            id: "asrt-001".into(),
+            name: "Block IoT lateral".into(),
+            src_zone: "opt4".into(),
+            src_ip: "10.0.40.50".into(),
+            dst_ip: "10.0.20.10".into(),
+            protocol: "tcp".into(),
+            dst_port: Some(443),
+            expected_action: ExpectedAction::Block,
+            enabled: true,
+            notes: "Segmentation".into(),
+        };
+        upgraded.insert_assertion(&a1).unwrap();
+        assert_eq!(upgraded.get_assertion("asrt-001").unwrap(), Some(a1.clone()));
+
+        let mut a1_edit = a1.clone();
+        a1_edit.enabled = false;
+        a1_edit.notes = "Paused".into();
+        upgraded.update_assertion("asrt-001", &a1_edit).unwrap();
+        assert!(!upgraded.get_assertion("asrt-001").unwrap().unwrap().enabled);
+
+        let imported = vec![
+            PolicyAssertion {
+                id: "asrt-002".into(),
+                name: "Allow DNS".into(),
+                src_zone: "opt4".into(),
+                src_ip: "10.0.40.50".into(),
+                dst_ip: "10.0.10.2".into(),
+                protocol: "udp".into(),
+                dst_port: Some(53),
+                expected_action: ExpectedAction::Pass,
+                enabled: true,
+                notes: "".into(),
+            },
+        ];
+        upgraded.import_assertions(&imported, false).unwrap();
+        assert_eq!(upgraded.list_assertions().unwrap().len(), 2);
+
+        upgraded.import_assertions(&imported, true).unwrap();
+        assert_eq!(upgraded.list_assertions().unwrap().len(), 1);
+        assert!(upgraded.delete_assertion("asrt-002").unwrap());
+        assert!(upgraded.list_assertions().unwrap().is_empty());
+
+        // Read-only open must reject mutations at the SQLite level.
+        drop(upgraded);
+        let ro2 = SnapshotDb::open_read_only_at(&db_path)
+            .expect("reopen read-only v2")
+            .expect("exists");
+        assert!(ro2.insert_assertion(&a1).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_db_creates_v2_backup_and_migrates_to_v3_preserving_data_and_host_crud() {
+        let dir = temp_test_dir("v2-to-v3");
+        let db_path = dir.join("gateview.db");
+
+        // Build a v0.6.0 (schema v2) database with snapshot + policy_assertions, without host_directory.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+                CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_name TEXT NOT NULL DEFAULT '',
+                    hostname TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    rule_count INTEGER NOT NULL,
+                    iface_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    raw_xml TEXT
+                );
+                CREATE TABLE policy_assertions (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    src_zone TEXT NOT NULL,
+                    src_ip TEXT NOT NULL,
+                    dst_ip TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    dst_port INTEGER,
+                    expected_action TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO schema_migrations VALUES (1, 'initial_schema_v1', '2026-12-22T00:00:00Z');
+                INSERT INTO schema_migrations VALUES (2, 'policy_assertions_v2', '2026-12-24T00:00:00Z');
+                INSERT INTO policy_assertions VALUES ('asrt-keep', 'Keep me', 'opt4', '10.0.40.50', '10.0.10.2', 'udp', 53, 'pass', 1, '', '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z');
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            let json = serde_json::to_string(&sample_snapshot()).unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (client_name, hostname, platform, source, captured_at, rule_count, iface_count, payload_json, raw_xml)
+                 VALUES ('Lab', 'fw-v2', 'opnsense', 'xml:v2.xml', '2026-12-24T00:00:00Z', 0, 0, ?1, '<opnsense/>')",
+                params![json],
+            )
+            .unwrap();
+        }
+
+        // Read-only open on v2 DB must NOT migrate or create .v2.bak, and list_hosts() returns empty cleanly.
+        {
+            let ro = SnapshotDb::open_read_only_at(&db_path)
+                .expect("read-only open v2")
+                .expect("exists");
+            assert!(ro.list_hosts().unwrap().is_empty());
+            assert!(!dir.join("gateview.db.v2.bak").exists());
+            let ver: i64 = ro
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 2);
+        }
+
+        // Read-write open upgrades v2 -> v3 and creates atomic .v2.bak backup.
+        let mut upgraded = SnapshotDb::open_at(&db_path).expect("upgrade v2 -> v3");
+        let bak_path = dir.join("gateview.db.v2.bak");
+        assert!(bak_path.exists(), "v2 -> v3 upgrade must create gateview.db.v2.bak");
+        assert!(std::fs::metadata(&bak_path).unwrap().len() > 0);
+
+        let user_ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, TARGET_SCHEMA_VERSION);
+        let mig_name: String = upgraded
+            .conn
+            .query_row(
+                "SELECT name FROM schema_migrations WHERE version = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mig_name, "host_directory_v3");
+
+        // Preserved snapshots and assertions
+        assert_eq!(upgraded.list().unwrap().len(), 1);
+        assert_eq!(upgraded.list_assertions().unwrap().len(), 1);
+
+        // Host directory CRUD + IPv6 canonicalization
+        let recs = vec![
+            HostRecord {
+                ip: "10.0.20.10".into(),
+                hostname: "proxy".into(),
+                domain: "lab.local".into(),
+                source: HostSource::ImportJson,
+                mac: Some("aa:bb:cc:dd:ee:ff".into()),
+                notes: "Ingress".into(),
+            },
+            HostRecord {
+                ip: "2001:0db8::0001".into(),
+                hostname: "v6host".into(),
+                domain: "".into(),
+                source: HostSource::ImportJson,
+                mac: None,
+                notes: "".into(),
+            },
+        ];
+        assert_eq!(upgraded.upsert_hosts(&recs, false).unwrap(), 2);
+        let listed = upgraded.list_hosts().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|h| h.ip == "2001:db8::1"));
+        assert!(upgraded.delete_host("2001:0db8::1").unwrap());
+        assert_eq!(upgraded.list_hosts().unwrap().len(), 1);
+
+        // Read-only open on v3 rejects mutations
+        drop(upgraded);
+        let ro3 = SnapshotDb::open_read_only_at(&db_path)
+            .expect("reopen read-only v3")
+            .expect("exists");
+        assert_eq!(ro3.list_hosts().unwrap().len(), 1);
+        assert!(ro3.delete_host("10.0.20.10").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_db_creates_v3_backup_and_migrates_to_v4_preserving_data_and_push_audit_crud() {
+        let dir = temp_test_dir("v3-to-v4");
+        let db_path = dir.join("gateview.db");
+
+        // Build a Milestone 2 (schema v3) database without push_audit_log.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+                CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_name TEXT NOT NULL DEFAULT '',
+                    hostname TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    rule_count INTEGER NOT NULL,
+                    iface_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    raw_xml TEXT
+                );
+                CREATE TABLE host_directory (
+                    ip TEXT PRIMARY KEY,
+                    hostname TEXT NOT NULL,
+                    domain TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'import_json',
+                    mac TEXT,
+                    notes TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO schema_migrations VALUES (1, 'initial_schema_v1', '2026-12-22T00:00:00Z');
+                INSERT INTO schema_migrations VALUES (2, 'policy_assertions_v2', '2026-12-24T00:00:00Z');
+                INSERT INTO schema_migrations VALUES (3, 'host_directory_v3', '2026-12-24T00:00:00Z');
+                INSERT INTO host_directory VALUES ('10.0.20.10', 'proxy', 'lab.local', 'import_json', NULL, '', '2026-12-24T00:00:00Z');
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+            let json = serde_json::to_string(&sample_snapshot()).unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (client_name, hostname, platform, source, captured_at, rule_count, iface_count, payload_json, raw_xml)
+                 VALUES ('Lab', 'fw-v3', 'opnsense', 'xml:v3.xml', '2026-12-24T00:00:00Z', 0, 0, ?1, '<opnsense/>')",
+                params![json],
+            )
+            .unwrap();
+        }
+
+        // Read-only open on v3 DB must NOT migrate or create .v3.bak, and list_push_audit() returns empty cleanly.
+        {
+            let ro = SnapshotDb::open_read_only_at(&db_path)
+                .expect("read-only open v3")
+                .expect("exists");
+            assert!(ro.list_push_audit(50).unwrap().is_empty());
+            assert!(!dir.join("gateview.db.v3.bak").exists());
+        }
+
+        // Read-write open upgrades v3 -> v4 and creates atomic gateview.db.v3.bak.
+        let upgraded = SnapshotDb::open_at(&db_path).expect("upgrade v3 -> v4");
+        let bak_path = dir.join("gateview.db.v3.bak");
+        assert!(bak_path.exists(), "v3 -> v4 upgrade must create gateview.db.v3.bak");
+        assert!(std::fs::metadata(&bak_path).unwrap().len() > 0);
+
+        let user_ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, TARGET_SCHEMA_VERSION);
+        let mig_name: String = upgraded
+            .conn
+            .query_row(
+                "SELECT name FROM schema_migrations WHERE version = 4",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mig_name, "push_audit_log_v4");
+
+        // Preserved snapshots and host_directory rows
+        assert_eq!(upgraded.list().unwrap().len(), 1);
+        assert_eq!(upgraded.list_hosts().unwrap().len(), 1);
+
+        // Push audit log CRUD + stale pending reconciliation
+        let row_id = upgraded
+            .insert_push_audit(
+                Some(1),
+                "https://10.0.0.1",
+                "applied",
+                "{\"add\":1,\"update\":0,\"toggle\":1,\"delete\":0}",
+                "2/2 PASS",
+                Some("1700000123"),
+                Some("2026-12-24T12:01:00Z"),
+                Some(1),
+                "Staged apply waiting confirm",
+            )
+            .unwrap();
+        let listed = upgraded.list_push_audit(20).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, row_id);
+        assert_eq!(listed[0].mode, "applied");
+        assert_eq!(listed[0].rollback_revision.as_deref(), Some("1700000123"));
+
+        assert!(
+            upgraded
+                .update_push_audit_status(row_id, "confirmed", None, None, "Confirmed by operator")
+                .unwrap()
+        );
+        let after = upgraded.list_push_audit(20).unwrap();
+        assert_eq!(after[0].mode, "confirmed");
+
+        // Insert an unconfirmed pending row and verify startup reconciliation marks it rolled_back
+        let stale_id = upgraded
+            .insert_push_audit(
+                Some(1),
+                "https://10.0.0.1",
+                "applied",
+                "{}",
+                "0/0",
+                Some("1700000999"),
+                None,
+                Some(1),
+                "",
+            )
+            .unwrap();
+        assert_eq!(upgraded.reconcile_stale_pending_pushes().unwrap(), 1);
+        let rows = upgraded.list_push_audit(20).unwrap();
+        let reconciled = rows.iter().find(|r| r.id == stale_id).unwrap();
+        assert_eq!(reconciled.mode, "outcome_unknown");
+
+        // Read-only open on v4/v5 rejects mutations
+        drop(upgraded);
+        let ro4 = SnapshotDb::open_read_only_at(&db_path)
+            .expect("reopen read-only v4")
+            .expect("exists");
+        assert_eq!(ro4.list_push_audit(20).unwrap().len(), 2);
+        assert!(
+            ro4.insert_push_audit(None, "https://x", "dry_run", "{}", "", None, None, None, "")
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v4_db_creates_v4_backup_and_migrates_to_v5_preserving_data_and_gitops_crud() {
+        let dir = temp_test_dir("v4-to-v5");
+        let db_path = dir.join("gateview.db");
+
+        // Build a schema v4 database without gitops_settings.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+                CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_name TEXT NOT NULL DEFAULT '',
+                    hostname TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    rule_count INTEGER NOT NULL,
+                    iface_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    raw_xml TEXT
+                );
+                CREATE TABLE push_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    target_id INTEGER,
+                    target_url TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    ops_summary_json TEXT NOT NULL,
+                    assertion_summary TEXT NOT NULL DEFAULT '',
+                    rollback_revision TEXT,
+                    expires_at TEXT,
+                    base_snapshot_id INTEGER,
+                    detail TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO schema_migrations VALUES (1, 'initial_schema_v1', '2026-12-22T00:00:00Z');
+                INSERT INTO schema_migrations VALUES (2, 'policy_assertions_v2', '2026-12-24T00:00:00Z');
+                INSERT INTO schema_migrations VALUES (3, 'host_directory_v3', '2026-12-24T00:00:00Z');
+                INSERT INTO schema_migrations VALUES (4, 'push_audit_log_v4', '2026-12-24T00:00:00Z');
+                PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            let json = serde_json::to_string(&sample_snapshot()).unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (client_name, hostname, platform, source, captured_at, rule_count, iface_count, payload_json, raw_xml)
+                 VALUES ('Lab', 'fw-v4', 'opnsense', 'xml:v4.xml', '2026-12-24T00:00:00Z', 0, 0, ?1, '<opnsense/>')",
+                params![json],
+            )
+            .unwrap();
+        }
+
+        // Read-only open on v4 DB must NOT migrate or create .v4.bak, and get_gitops_settings() returns defaults cleanly.
+        {
+            let ro = SnapshotDb::open_read_only_at(&db_path)
+                .expect("read-only open v4")
+                .expect("exists");
+            let def = ro.get_gitops_settings().unwrap();
+            assert!(!def.enabled);
+            assert!(def.auto_commit_on_drift);
+            assert!(!def.auto_push);
+            assert!(!dir.join("gateview.db.v4.bak").exists());
+        }
+
+        // Read-write open upgrades v4 -> v5 and creates atomic gateview.db.v4.bak.
+        let upgraded = SnapshotDb::open_at(&db_path).expect("upgrade v4 -> v5");
+        let bak_path = dir.join("gateview.db.v4.bak");
+        assert!(bak_path.exists(), "v4 -> v5 upgrade must create gateview.db.v4.bak");
+        assert!(std::fs::metadata(&bak_path).unwrap().len() > 0);
+
+        let user_ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, TARGET_SCHEMA_VERSION);
+        let mig_name: String = upgraded
+            .conn
+            .query_row(
+                "SELECT name FROM schema_migrations WHERE version = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mig_name, "gitops_settings_v5");
+        assert_eq!(upgraded.list().unwrap().len(), 1);
+
+        // Save config, record run result, verify subsequent config save preserves run status
+        let saved = upgraded
+            .save_gitops_settings(&GitOpsSettings {
+                enabled: true,
+                repo_subdir: "homelab".to_string(),
+                author_name: "Ops Bot".to_string(),
+                author_email: "ops@example.com".to_string(),
+                branch: "drift".to_string(),
+                auto_commit_on_drift: true,
+                auto_push: false,
+                last_commit_sha: Some("forged-sha".to_string()),
+                last_commit_at: Some("forged-at".to_string()),
+                last_error: Some("forged-err".to_string()),
+            })
+            .unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.repo_subdir, "homelab");
+        assert_eq!(saved.last_commit_sha, None);
+
+        let after_run = upgraded
+            .update_gitops_run_result(
+                Some("0123456789abcdef0123456789abcdef01234567"),
+                Some("2026-12-24T12:30:00Z"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            after_run.last_commit_sha.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(after_run.last_error, None);
+
+        let saved_again = upgraded
+            .save_gitops_settings(&GitOpsSettings {
+                auto_push: true,
+                ..after_run.clone()
+            })
+            .unwrap();
+        assert!(saved_again.auto_push);
+        assert_eq!(
+            saved_again.last_commit_sha.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        // Read-only open on v5 rejects mutations
+        drop(upgraded);
+        let ro5 = SnapshotDb::open_read_only_at(&db_path)
+            .expect("reopen read-only v5")
+            .expect("exists");
+        assert!(ro5.get_gitops_settings().unwrap().enabled);
+        assert!(ro5.save_gitops_settings(&GitOpsSettings::default()).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

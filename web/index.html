@@ -108,6 +108,7 @@
           </svg>
         </button>
         <h1 class="hdr-title">Gateview</h1>
+        <span id="hdrPlatformPill" class="platform-pill hidden" title="Detected firewall platform"></span>
         <span id="sampleDataTag" class="sample-tag hidden">Sample XML</span>
         <label for="hdrSnapSelect" class="sr-only">Active firewall snapshot</label>
         <select id="hdrSnapSelect" class="hdr-snap-select" title="Switch active snapshot"></select>
@@ -156,6 +157,12 @@
             <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
           </svg>
           <span class="btn-label-hide-sm">Export</span>
+        </button>
+        <button type="button" class="btn hidden" id="btnSignOut" data-action="auth-logout" title="Sign out of Gateview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>
+          </svg>
+          <span class="btn-label-hide-sm">Sign Out</span>
         </button>
       </div>
     </header>
@@ -211,6 +218,7 @@
                   <button type="button" class="btn btn-sm" id="btnTopoGroup" aria-pressed="false">Tiers: Off</button>
                   <button type="button" class="btn btn-sm hidden" id="btnTopoExpandAll" aria-pressed="false">Expand All</button>
                   <button type="button" class="btn btn-sm" id="btnTopoFlow" aria-pressed="false" title="Animate focused paths only (zero idle CPU)">Flow</button>
+                  <button type="button" class="btn btn-sm" id="btnTopoTraffic" aria-pressed="false" title="Scale edge widths by live traffic hits and ghost zero-hit rules">Traffic / Decay</button>
                 </div>
 
                 <div class="float-cluster">
@@ -231,6 +239,7 @@
                 <span><i class="dot" style="background:var(--warn)"></i>WAN / Inward</span>
                 <span><i class="dot" style="background:var(--cobalt)"></i>Trusted / Core</span>
                 <span><i class="dot" style="background:var(--vpn)"></i>VPN / Untrusted</span>
+                <span id="topoDecayLegend" class="hidden"><i class="dot dot-ghost"></i>Zero-Hit / Decayed</span>
                 <span id="topoStatusChip" class="topo-status-chip hidden" role="status" aria-live="polite"></span>
               </div>
               <span class="legend-hint">Wheel: zoom · Drag: pan · Click tier to expand</span>
@@ -284,8 +293,9 @@
             <form id="simForm">
               <h2 class="insp-sec">Packet Query</h2>
               <div class="form-row"><label for="simIface">Ingress Interface</label><select id="simIface"></select></div>
-              <div class="form-row"><label for="simSrc">Source IP</label><input id="simSrc" value="192.168.30.50" spellcheck="false" autocomplete="off" /></div>
-              <div class="form-row"><label for="simDst">Destination IP</label><input id="simDst" value="192.168.20.10" spellcheck="false" autocomplete="off" /></div>
+              <div class="form-row"><label for="simSrc">Source IP</label><input id="simSrc" list="hostIpDatalist" value="192.168.30.50" spellcheck="false" autocomplete="off" /><div id="simSrcHostHint" class="host-input-hint mono"></div></div>
+              <div class="form-row"><label for="simDst">Destination IP</label><input id="simDst" list="hostIpDatalist" value="192.168.20.10" spellcheck="false" autocomplete="off" /><div id="simDstHostHint" class="host-input-hint mono"></div></div>
+              <datalist id="hostIpDatalist"></datalist>
               <div class="form-row"><label for="simProto">Protocol</label>
                 <select id="simProto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select>
               </div>
@@ -316,19 +326,46 @@
             <input id="ruleSearch" type="search" placeholder="Filter IP, port, descr..." style="min-width:210px;" spellcheck="false" autocomplete="off" />
             <label for="ruleIfaceFilter" class="sr-only">Filter by interface</label>
             <select id="ruleIfaceFilter"><option value="">All interfaces</option></select>
+            <div class="pill-group" id="decayFilterGroup" role="group" aria-label="Zero-hit decay filter">
+              <button type="button" class="pill active" data-decay-filter="all" aria-pressed="true">All Hits</button>
+              <button type="button" class="pill" data-decay-filter="zero" aria-pressed="false">Zero-Hit</button>
+              <button type="button" class="pill" data-decay-filter="30" aria-pressed="false">30d+</button>
+              <button type="button" class="pill" data-decay-filter="60" aria-pressed="false">60d+</button>
+              <button type="button" class="pill" data-decay-filter="90" aria-pressed="false">90d+</button>
+            </div>
             <label for="showAuto" class="check-label" style="font-size:12px; color:var(--text-secondary);">
               <input type="checkbox" id="showAuto" /> Auto rules
             </label>
           </div>
           <div class="subbar-group">
+            <button type="button" class="btn btn-sm" id="btnToggleAssertions" data-action="toggle-assertions" aria-expanded="true" aria-controls="assertionsPanel">Assertions <span id="assertionsBtnBadge" class="badge b-info">0</span></button>
             <button type="button" class="btn btn-sm" id="btnWhatIf" data-action="toggle-whatif">What-If Sandbox</button>
             <button type="button" class="btn btn-sm" id="btnPrune" data-action="toggle-prune">Safe-to-Prune</button>
             <button type="button" class="btn btn-sm" data-action="toggle-rules-top">Audit &amp; Stats</button>
+            <button type="button" class="btn btn-sm" id="btnExposureBoard" data-action="toggle-exposure" aria-expanded="false" aria-controls="exposurePanel">Exposure Board <span id="exposureBtnBadge" class="badge b-info">0</span></button>
             <button type="button" class="btn btn-sm" data-action="open-alias-drawer">Aliases &amp; NAT</button>
+            <button type="button" class="btn btn-sm" id="btnHostDir" data-action="open-host-drawer">Hosts <span id="hostsBtnBadge" class="badge b-info">0</span></button>
           </div>
         </div>
         <div id="whatIfBanner" class="rules-banner rules-banner-whatif hidden"></div>
         <div id="pruneBanner" class="rules-banner rules-banner-prune hidden"></div>
+        <div id="consolidationPanel" class="consolidation-panel hidden" aria-label="Rule consolidation suggestions"></div>
+        <div id="exposurePanel" class="exposure-panel hidden" aria-label="External exposure board"></div>
+        <div id="assertionsPanel" class="assertions-panel" aria-label="Policy assertions">
+          <div class="assertions-hdr">
+            <div class="subbar-group">
+              <h2 class="insp-sec" style="margin:0;">Policy Assertions</h2>
+              <div id="assertionsSummaryStrip" class="assertions-summary mono"></div>
+            </div>
+            <div class="subbar-group">
+              <button type="button" class="btn btn-sm btn-primary" id="btnAddAssertion" data-action="assertion-add">+ Add Assertion</button>
+              <button type="button" class="btn btn-sm" id="btnRunAssertions" data-action="assertion-run">Run All</button>
+              <button type="button" class="btn btn-sm" id="btnImportAssertions" data-action="assertion-import-open">Import JSON</button>
+              <button type="button" class="btn btn-sm" id="btnExportAssertions" data-action="assertion-export">Export JSON</button>
+            </div>
+          </div>
+          <div id="assertionsList" class="assertions-list"></div>
+        </div>
         <div class="rules-top" id="rulesTopStrip">
           <div id="rulesSummaryCharts"><div class="skel-stack" style="padding:4px 0;"><div class="skeleton-line"></div><div class="skeleton-line" style="width:60%"></div></div></div>
           <div id="auditBox" tabindex="-1"><div class="skel-stack" style="padding:4px 0;"><div class="skeleton-line" style="width:85%"></div></div></div>
@@ -395,6 +432,77 @@
             </thead>
             <tbody id="fleetTbody"></tbody>
           </table>
+
+          <div class="push-audit-section" id="pushAuditSection">
+            <div class="push-audit-hdr">
+              <h2 class="insp-sec" style="margin:0;">Recent OPNsense Push History</h2>
+              <button type="button" class="btn btn-sm" data-action="refresh-push-audit">Refresh</button>
+            </div>
+            <table class="data" aria-label="OPNsense push audit history">
+              <thead>
+                <tr>
+                  <th class="th-plain">Time (UTC)</th>
+                  <th class="th-plain">Target</th>
+                  <th class="th-plain">Status</th>
+                  <th class="th-plain">Operations</th>
+                  <th class="th-plain">Assertions</th>
+                  <th class="th-plain">Rollback Rev</th>
+                  <th class="th-plain">Detail</th>
+                </tr>
+              </thead>
+              <tbody id="pushAuditTbody"></tbody>
+            </table>
+          </div>
+
+          <section class="gitops-card" id="gitopsCard" aria-labelledby="gitopsCardTitle">
+            <div class="gitops-card-hdr">
+              <div>
+                <h2 class="insp-sec" id="gitopsCardTitle" style="margin:0;">Git-Ops Drift Backups</h2>
+                <p class="text-muted gitops-subtitle">Commits audit brief and snapshot JSON to a confined local Git repository on drift or on demand. For OPNsense/pfSense XML snapshots, secrets and comments are redacted into config-sanitized.xml; non-XML vendor configs omit raw source files.</p>
+              </div>
+              <div class="subbar-group">
+                <span id="gitopsStatePill" class="pill-badge">Disabled</span>
+                <button type="button" class="btn btn-sm btn-primary" id="btnGitOpsRun" data-action="gitops-run">Backup Snapshot Now</button>
+              </div>
+            </div>
+            <form id="gitopsForm" class="gitops-form">
+              <div class="gitops-checks">
+                <label for="goEnabled" class="check-label"><input type="checkbox" id="goEnabled" /> Enable Git-Ops Drift Backups</label>
+                <label for="goAutoCommit" class="check-label"><input type="checkbox" id="goAutoCommit" checked /> Auto-commit on fleet drift</label>
+                <label for="goAutoPush" class="check-label"><input type="checkbox" id="goAutoPush" /> Auto-push to <span class="mono">origin</span> (opt-in)</label>
+              </div>
+              <div class="gitops-grid">
+                <div class="field-group">
+                  <label for="goRepoSubdir">Repo Subdir (confined inside Git-Ops root)</label>
+                  <input type="text" id="goRepoSubdir" class="mono" placeholder="(root) or fleet-backups" />
+                </div>
+                <div class="field-group">
+                  <label for="goBranch">Branch</label>
+                  <input type="text" id="goBranch" class="mono" value="main" placeholder="main" required />
+                </div>
+                <div class="field-group">
+                  <label for="goAuthorName">Author Name</label>
+                  <input type="text" id="goAuthorName" value="Gateview Git-Ops" placeholder="Gateview Git-Ops" required />
+                </div>
+                <div class="field-group">
+                  <label for="goAuthorEmail">Author Email</label>
+                  <input type="email" id="goAuthorEmail" class="mono" value="gateview@localhost" placeholder="gateview@localhost" required />
+                </div>
+              </div>
+              <div class="gitops-footer">
+                <div class="gitops-status-strip">
+                  <span class="text-muted">Last commit:</span>
+                  <code id="goLastSha" class="mono">—</code>
+                  <span id="goLastAt" class="text-muted mono">Never</span>
+                  <span id="goLastErr" class="gitops-err hidden" role="alert"></span>
+                </div>
+                <div class="subbar-group">
+                  <span id="goMsg" class="form-msg" role="status" aria-live="polite"></span>
+                  <button type="submit" class="btn btn-sm" id="btnSaveGitOps">Save Config</button>
+                </div>
+              </div>
+            </form>
+          </section>
         </div>
 
         <div id="mspViewSnaps" class="split hidden" role="tabpanel" aria-labelledby="msp-tab-snaps">
@@ -582,13 +690,13 @@
 <dialog id="connectDialog" class="app-dialog" aria-labelledby="connectDialogTitle">
   <div class="dialog-panel">
     <div class="dialog-hdr">
-      <h2 id="connectDialogTitle">Connect Firewall / Upload XML</h2>
+      <h2 id="connectDialogTitle">Connect Firewall / Upload Config</h2>
       <button type="button" class="btn btn-icon-sm" data-close-dialog="connectDialog" aria-label="Close dialog">×</button>
     </div>
 
     <div class="pill-group" id="connectTablist" role="tablist" aria-label="Import source">
       <button type="button" class="pill active" role="tab" id="connect-tab-api" data-connect-tab="api" aria-controls="connectPanelApi" aria-selected="true" tabindex="0">Live OPNsense API</button>
-      <button type="button" class="pill" role="tab" id="connect-tab-xml" data-connect-tab="xml" aria-controls="connectPanelXml" aria-selected="false" tabindex="-1">Upload config.xml</button>
+      <button type="button" class="pill" role="tab" id="connect-tab-xml" data-connect-tab="xml" aria-controls="connectPanelXml" aria-selected="false" tabindex="-1">Upload Config</button>
     </div>
 
     <form id="connectApiForm" role="tabpanel" aria-labelledby="connect-tab-api">
@@ -611,11 +719,20 @@
 
     <div id="connectPanelXml" role="tabpanel" aria-labelledby="connect-tab-xml" class="hidden">
       <div class="form-row"><label for="uploadClientName">Client / Site Label (optional)</label><input id="uploadClientName" placeholder="e.g. Acme Corp HQ or Homelab" autocomplete="off" /></div>
-      <div class="dropzone" id="xmlDropzone" tabindex="0" role="button" aria-label="Select or drop a config.xml file">
-        <div>Drop a <code>config.xml</code> file here or press Enter / click to browse</div>
-        <div class="text-muted" style="font-size:11px; margin-top:4px;">Up to 32 MB · parsed locally on this machine</div>
-        <label for="xmlFileInput" class="sr-only">Choose config.xml file</label>
-        <input type="file" id="xmlFileInput" accept=".xml,text/xml,application/xml" class="sr-only" />
+      <div class="vendor-chip-row" aria-label="Supported firewall config formats">
+        <span class="vendor-chip plat-opnsense">OPNsense</span>
+        <span class="vendor-chip plat-pfsense">pfSense</span>
+        <span class="vendor-chip plat-unifi">UniFi ZBF</span>
+        <span class="vendor-chip plat-mikrotik">MikroTik .rsc</span>
+        <span class="vendor-chip plat-edgeos">EdgeRouter / VyOS</span>
+        <span class="vendor-chip plat-proxmox">Proxmox / nftables / UFW</span>
+        <span class="vendor-chip plat-tailscale">Tailscale .hujson</span>
+      </div>
+      <div class="dropzone" id="xmlDropzone" tabindex="0" role="button" aria-label="Select or drop a firewall config file">
+        <div>Drop a firewall config file here or press Enter / click to browse</div>
+        <div class="text-muted" style="font-size:11px; margin-top:4px;">Auto-detects XML, JSON/HuJSON, .rsc, .boot, .fw, .nft, UFW · Up to 32 MB · parsed locally</div>
+        <label for="xmlFileInput" class="sr-only">Choose firewall config file</label>
+        <input type="file" id="xmlFileInput" accept=".xml,.json,.hujson,.rsc,.boot,.conf,.fw,.nft,.rules,.txt,text/xml,application/xml,application/json,text/plain" class="sr-only" />
       </div>
       <div id="uploadErr" class="form-err" role="alert"></div>
       <div class="dialog-foot">
@@ -633,6 +750,45 @@
       <button type="button" class="btn btn-sm" data-close-dialog="aliasNatDialog">Close</button>
     </div>
     <div id="aliasNatContent" style="display:flex; flex-direction:column; gap:14px;"></div>
+  </div>
+</dialog>
+
+<!-- Native Dialog: Host Directory (DNS / DHCP / Tailscale / JSON Import) -->
+<dialog id="hostDirDialog" class="app-dialog drawer-dialog" aria-labelledby="hostDirTitle">
+  <div class="dialog-panel">
+    <div class="dialog-hdr">
+      <h2 id="hostDirTitle">Host Directory (DNS / DHCP Enrichment)</h2>
+      <button type="button" class="btn btn-sm" data-close-dialog="hostDirDialog">Close</button>
+    </div>
+    <div class="subbar-group" style="justify-content:space-between; flex-wrap:wrap;">
+      <input id="hostDirSearch" type="search" placeholder="Search IP, hostname, domain, MAC..." style="flex:1; min-width:180px;" spellcheck="false" autocomplete="off" />
+      <span id="hostDirSummary" class="mono text-muted" style="font-size:11px;"></span>
+    </div>
+    <div id="hostDirList" class="host-dir-list"></div>
+    <form id="hostImportForm" style="border-top:1px solid var(--border); padding-top:10px; margin-top:6px;">
+      <h3 class="insp-sec" style="margin-top:0;">Import Hosts (JSON, Pi-hole / DHCP Export, or Tailscale status --json)</h3>
+      <div class="form-grid-2">
+        <div class="form-row">
+          <label for="hostImportMode">Import Mode</label>
+          <select id="hostImportMode">
+            <option value="merge">Merge (upsert by IP)</option>
+            <option value="replace">Replace persisted imports</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="hostImportFile">Load JSON File</label>
+          <input type="file" id="hostImportFile" accept=".json,application/json" />
+        </div>
+      </div>
+      <div class="form-row">
+        <label for="hostImportJson">JSON Payload</label>
+        <textarea id="hostImportJson" rows="5" placeholder='[{"ip":"10.0.20.10","hostname":"proxy","domain":"lab.local"}] or tailscale status --json' spellcheck="false"></textarea>
+      </div>
+      <div id="hostImportErr" class="form-err" role="alert"></div>
+      <div class="dialog-foot">
+        <button type="submit" class="btn btn-primary btn-sm" id="btnHostImportSubmit">Import Hosts</button>
+      </div>
+    </form>
   </div>
 </dialog>
 
@@ -732,6 +888,286 @@
       </div>
     </div>
   </form>
+</dialog>
+
+<!-- Native Dialog: Add / Edit Policy Assertion -->
+<dialog id="assertionDialog" class="app-dialog" aria-labelledby="assertionDialogTitle">
+  <form class="dialog-panel" id="assertionForm">
+    <div class="dialog-hdr">
+      <h2 id="assertionDialogTitle">New Policy Assertion</h2>
+      <button type="button" class="btn btn-icon-sm" data-close-dialog="assertionDialog" aria-label="Close dialog">×</button>
+    </div>
+    <input type="hidden" id="asrtId" value="" />
+    <div class="form-row"><label for="asrtName">Assertion Name (required)</label><input id="asrtName" placeholder="e.g. Block IoT lateral traffic to Servers" autocomplete="off" /></div>
+    <div class="form-grid-2">
+      <div class="form-row"><label for="asrtZone">Source Zone (interface)</label><select id="asrtZone"></select></div>
+      <div class="form-row"><label for="asrtExpected">Expected Action</label>
+        <select id="asrtExpected"><option value="pass">Pass (Allow)</option><option value="block">Block (Deny)</option></select>
+      </div>
+    </div>
+    <div class="form-grid-2">
+      <div class="form-row"><label for="asrtSrcIp">Source IP</label><input id="asrtSrcIp" placeholder="10.0.40.50" spellcheck="false" autocomplete="off" /></div>
+      <div class="form-row"><label for="asrtDstIp">Destination IP</label><input id="asrtDstIp" placeholder="10.0.20.10" spellcheck="false" autocomplete="off" /></div>
+    </div>
+    <div class="form-grid-2">
+      <div class="form-row"><label for="asrtProto">Protocol</label>
+        <select id="asrtProto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="any">ANY (TCP/UDP/ICMP)</option></select>
+      </div>
+      <div class="form-row"><label for="asrtPort">Destination Port (optional)</label><input id="asrtPort" placeholder="443" inputmode="numeric" spellcheck="false" autocomplete="off" /></div>
+    </div>
+    <div class="form-row"><label for="asrtNotes">Notes (optional)</label><input id="asrtNotes" placeholder="Compliance requirement or change ticket" autocomplete="off" /></div>
+    <div class="form-row">
+      <label for="asrtEnabled" class="check-label"><input type="checkbox" id="asrtEnabled" checked /> Enabled</label>
+    </div>
+    <div id="asrtErr" class="form-err" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="assertionDialog">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="btnAssertionSubmit">Save Assertion</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Native Dialog: Import Policy Assertions JSON -->
+<dialog id="assertionImportDialog" class="app-dialog" aria-labelledby="assertionImportTitle">
+  <form class="dialog-panel" id="assertionImportForm">
+    <div class="dialog-hdr">
+      <h2 id="assertionImportTitle">Import Policy Assertions (JSON)</h2>
+      <button type="button" class="btn btn-icon-sm" data-close-dialog="assertionImportDialog" aria-label="Close dialog">×</button>
+    </div>
+    <div class="form-row">
+      <label for="asrtImportMode">Import Mode</label>
+      <select id="asrtImportMode">
+        <option value="merge">Merge (upsert by ID, keep existing)</option>
+        <option value="replace">Replace (overwrite existing assertions)</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label for="asrtImportFile">Load JSON File</label>
+      <input type="file" id="asrtImportFile" accept=".json,application/json" />
+    </div>
+    <div class="form-row">
+      <label for="asrtImportJson">Or Paste Assertion Suite JSON</label>
+      <textarea id="asrtImportJson" rows="7" placeholder='{"schema":"gateview.assertions.v1","assertions":[...]}' spellcheck="false"></textarea>
+    </div>
+    <div id="asrtImportErr" class="form-err" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="assertionImportDialog">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="btnAssertionImportSubmit">Import Suite</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Native Dialog: Rule Editor Drawer (What-If Sandbox Create / Edit) -->
+<dialog id="ruleEditorDialog" class="app-dialog drawer-dialog" aria-labelledby="ruleEditorTitle">
+  <form class="dialog-panel" id="ruleEditorForm">
+    <div class="dialog-hdr">
+      <h2 id="ruleEditorTitle">New Firewall Rule</h2>
+      <button type="button" class="btn btn-icon-sm" data-close-dialog="ruleEditorDialog" aria-label="Close rule editor">×</button>
+    </div>
+    <input type="hidden" id="reRuleId" value="" />
+    <datalist id="reEndpointDatalist"></datalist>
+    <datalist id="rePortDatalist"></datalist>
+
+    <div class="form-grid-2">
+      <div class="form-row">
+        <label for="reAction">Action</label>
+        <select id="reAction">
+          <option value="pass">Pass (Allow)</option>
+          <option value="block">Block (Drop)</option>
+          <option value="reject">Reject (RST / ICMP Unreach)</option>
+          <option value="match">Match (Non-terminal)</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label for="reDirection">Direction</label>
+        <select id="reDirection">
+          <option value="in">In (Ingress)</option>
+          <option value="out">Out (Egress)</option>
+          <option value="any">Any</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="form-row">
+        <label for="reInterface">Interface / Zone</label>
+        <select id="reInterface"></select>
+      </div>
+      <div class="form-row">
+        <label for="reIpFamily">IP Family</label>
+        <select id="reIpFamily">
+          <option value="inet">IPv4 (inet)</option>
+          <option value="inet6">IPv6 (inet6)</option>
+          <option value="inet46">IPv4 + IPv6 (inet46)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="form-row">
+        <label for="reProtocol">Protocol</label>
+        <select id="reProtocol">
+          <option value="any">Any</option>
+          <option value="tcp">TCP</option>
+          <option value="udp">UDP</option>
+          <option value="tcp/udp">TCP / UDP</option>
+          <option value="icmp">ICMP</option>
+          <option value="icmpv6">ICMPv6</option>
+          <option value="igmp">IGMP</option>
+          <option value="ospf">OSPF</option>
+          <option value="carp">CARP</option>
+          <option value="esp">ESP</option>
+          <option value="gre">GRE</option>
+        </select>
+      </div>
+      <div class="form-row" id="rePositionRow">
+        <label for="rePosition">Insert Position</label>
+        <select id="rePosition">
+          <option value="top">Top (#1 — evaluated first)</option>
+          <option value="bottom">Bottom (end of rule table)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="re-flags-row">
+      <label for="reEnabled" class="check-label"><input type="checkbox" id="reEnabled" checked /> Enabled</label>
+      <label for="reFloating" class="check-label"><input type="checkbox" id="reFloating" /> Floating rule</label>
+      <label for="reQuick" class="check-label"><input type="checkbox" id="reQuick" checked /> Quick (first-match)</label>
+      <label for="reLog" class="check-label"><input type="checkbox" id="reLog" /> Log packets</label>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="form-row">
+        <label for="reSrc">Source (IP, CIDR, Alias, or any)</label>
+        <input id="reSrc" list="reEndpointDatalist" placeholder="any, lan, 10.0.10.0/24, RFC1918" spellcheck="false" autocomplete="off" />
+        <label for="reSrcNot" class="check-label" style="margin-top:4px; font-size:11.5px;"><input type="checkbox" id="reSrcNot" /> Invert source (!)</label>
+      </div>
+      <div class="form-row">
+        <label for="reSrcPort">Source Port (optional)</label>
+        <input id="reSrcPort" list="rePortDatalist" placeholder="any, 443, 1024:65535, alias" spellcheck="false" autocomplete="off" />
+      </div>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="form-row">
+        <label for="reDst">Destination (IP, CIDR, Alias, or any)</label>
+        <input id="reDst" list="reEndpointDatalist" placeholder="any, 10.0.20.10, AppServers" spellcheck="false" autocomplete="off" />
+        <label for="reDstNot" class="check-label" style="margin-top:4px; font-size:11.5px;"><input type="checkbox" id="reDstNot" /> Invert destination (!)</label>
+      </div>
+      <div class="form-row">
+        <label for="reDstPort">Destination Port (optional)</label>
+        <input id="reDstPort" list="rePortDatalist" placeholder="443, 80:443, WebPorts" spellcheck="false" autocomplete="off" />
+      </div>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="form-row">
+        <label for="reGateway">Gateway (optional)</label>
+        <input id="reGateway" placeholder="Default routing table" spellcheck="false" autocomplete="off" />
+      </div>
+      <div class="form-row">
+        <label for="reDescr">Description</label>
+        <input id="reDescr" placeholder="e.g. Allow LAN admins HTTPS to Management" autocomplete="off" />
+      </div>
+    </div>
+
+    <div id="reErr" class="form-err" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="ruleEditorDialog">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="btnRuleEditorSubmit">Save Rule in Sandbox</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Native Dialog: Staged OPNsense Push & 60s Dead-Man's-Switch Rollback -->
+<dialog id="stagedPushDialog" class="app-dialog app-dialog-wide" aria-labelledby="stagedPushTitle">
+  <div class="dialog-panel">
+    <div class="dialog-hdr">
+      <h2 id="stagedPushTitle">Staged OPNsense Push &amp; Rollback</h2>
+      <div class="subbar-group">
+        <span id="stagedPushStepBadge" class="chip" style="font-weight:600;">Step 1 · Dry-Run Review</span>
+        <button type="button" class="btn btn-icon-sm" data-action="close-staged-push" aria-label="Close push modal">×</button>
+      </div>
+    </div>
+
+    <!-- Step 1: Dry-Run Review & Pre-Flight Safety Gate -->
+    <div id="pushStepReview" class="push-step-wrap">
+      <div class="form-row">
+        <label for="pushTargetSelect">OPNsense Fleet Target</label>
+        <select id="pushTargetSelect"></select>
+        <div id="pushTargetHint" class="text-muted" style="font-size:11px; margin-top:3px;"></div>
+      </div>
+
+      <div id="pushOpsSummary" class="geo-push-diff"></div>
+
+      <div id="pushSafetyChecklist" class="push-safety-grid"></div>
+
+      <div id="pushLegacyBox" class="push-legacy-box hidden"></div>
+
+      <div>
+        <div class="insp-sec" style="margin:0 0 6px;">Staged Rule Operations</div>
+        <div id="pushDiffList" class="push-diff-list"></div>
+      </div>
+
+      <div id="pushOverrideBox" class="push-override-box hidden">
+        <label for="pushOverrideAck" class="check-label">
+          <input type="checkbox" id="pushOverrideAck" />
+          <span>I acknowledge the failed pre-flight safety checks above and explicitly override the safety gate.</span>
+        </label>
+      </div>
+
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span class="insp-sec" style="margin:0;">OPNsense MVC API Preview</span>
+        <button type="button" class="btn btn-sm" id="pushCopySnippetBtn" data-action="push-copy-snippet">Copy API Snippet</button>
+      </div>
+      <pre id="pushApiSnippet" class="geo-push-pre"></pre>
+      <div id="pushReviewErr" class="form-err" role="alert"></div>
+
+      <div class="dialog-foot dialog-foot-split">
+        <button type="button" class="btn" data-action="close-staged-push">Close</button>
+        <div class="subbar-group">
+          <button type="button" class="btn btn-sm hidden" id="pushExportXmlFallbackBtn" data-action="export-xml">Export Patched XML</button>
+          <button type="button" class="btn btn-primary btn-hold" id="btnPushLiveExec" data-hold-action="whatif-push-exec" disabled><span>Hold to Push Live</span></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Step 2: 60-Second Dead-Man's-Switch Countdown -->
+    <div id="pushStepCountdown" class="push-step-wrap hidden">
+      <div class="push-countdown-card" id="pushCountdownCard">
+        <div class="push-countdown-top">
+          <div>
+            <div class="insp-sec" style="margin:0;">60-Second Dead-Man's-Switch Rollback</div>
+            <div id="pushCountdownSubtitle" class="text-secondary" style="font-size:12px; margin-top:2px;">Verify firewall connectivity before the timer expires or OPNsense will automatically revert.</div>
+          </div>
+          <div class="push-countdown-num mono" id="pushCountdownNum">60s</div>
+        </div>
+        <div class="push-countdown-track"><div class="push-countdown-fill" id="pushCountdownFill" style="width:100%"></div></div>
+        <div class="push-heartbeat" id="pushHeartbeatBar">
+          <span class="heartbeat-dot heartbeat-pending" id="pushHeartbeatDot"></span>
+          <span id="pushHeartbeatText" class="mono" style="font-size:11.5px;">Probing target reachability...</span>
+          <span id="pushRollbackRevBadge" class="chip mono" style="margin-left:auto;"></span>
+        </div>
+      </div>
+
+      <div id="pushFinalOutcome" class="hidden"></div>
+
+      <div>
+        <div class="insp-sec" style="margin:0 0 6px;">Executed Operations</div>
+        <div id="pushAppliedOpsList" class="push-diff-list"></div>
+      </div>
+
+      <div id="pushCountdownErr" class="form-err" role="alert"></div>
+
+      <div class="dialog-foot dialog-foot-split">
+        <button type="button" class="btn" data-action="close-staged-push">Close</button>
+        <div class="subbar-group">
+          <button type="button" class="btn btn-sm" id="btnPushProbeNow" data-action="push-probe-now">Probe Now</button>
+          <button type="button" class="btn btn-primary" id="btnPushConfirm" data-action="push-confirm-now">Confirm Connectivity &amp; Keep Changes</button>
+        </div>
+      </div>
+    </div>
+  </div>
 </dialog>
 
 <!-- Native Dialog: XML Export Safety Warning -->

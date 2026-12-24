@@ -56,29 +56,41 @@ pub fn simulate_packet(snap: &FirewallSnapshot, query: &PacketQuery) -> Result<S
         }
     }
 
-    // Step 2: Build evaluation order: floating rules first, then interface rules (skipping internal automatic rules)
-    let mut ordered: Vec<&FilterRule> = snap
-        .rules
-        .iter()
-        .filter(|r| {
-            r.enabled
-                && !r.automatic
-                && r.floating
-                && (r.interface == "floating" || iface_matches(&r.interface, &ingress))
-        })
-        .collect();
-    let mut iface_rules: Vec<&FilterRule> = snap
-        .rules
-        .iter()
-        .filter(|r| r.enabled && !r.automatic && !r.floating && iface_matches(&r.interface, &ingress))
-        .collect();
-    ordered.append(&mut iface_rules);
+    // Step 2: Build evaluation order. FreeBSD pf (OPNsense/pfSense) evaluates floating rules first,
+    // then interface rules; all other vendors evaluate strictly in sequential rule order.
+    let ordered: Vec<&FilterRule> = if snap.platform.uses_floating_first() {
+        let mut out: Vec<&FilterRule> = snap
+            .rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && !r.automatic
+                    && r.floating
+                    && (r.interface == "floating" || iface_matches(&r.interface, &ingress))
+            })
+            .collect();
+        out.extend(snap.rules.iter().filter(|r| {
+            r.enabled && !r.automatic && !r.floating && iface_matches(&r.interface, &ingress)
+        }));
+        out
+    } else {
+        snap.rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && !r.automatic
+                    && ((r.floating && r.interface == "floating")
+                        || iface_matches(&r.interface, &ingress))
+            })
+            .collect()
+    };
 
     let mut trace = Vec::new();
     let mut last_match: Option<&FilterRule> = None;
+    let include_out = snap.platform.is_host_firewall();
 
     for rule in ordered {
-        if rule.direction == Direction::Out {
+        if !include_out && rule.direction == Direction::Out {
             continue;
         }
         if !family_matches(&rule.ip_family, src_ip) {
@@ -101,6 +113,9 @@ pub fn simulate_packet(snap: &FirewallSnapshot, query: &PacketQuery) -> Result<S
         });
 
         if matched {
+            if rule.action == RuleAction::Match {
+                continue;
+            }
             last_match = Some(rule);
             if rule.quick {
                 return Ok(SimulationResult {
@@ -124,7 +139,11 @@ pub fn simulate_packet(snap: &FirewallSnapshot, query: &PacketQuery) -> Result<S
             decision: rule.action.clone(),
             implicit_default: false,
             matched_rule_id: Some(rule.id.clone()),
-            matched_description: rule.description.clone(),
+            matched_description: if rule.description.is_empty() {
+                format!("Rule #{} ({})", rule.order, rule.interface)
+            } else {
+                rule.description.clone()
+            },
             nat_match,
             trace,
         })
@@ -186,7 +205,13 @@ fn evaluate_rule(
             ),
         );
     }
-    let quick_note = if rule.quick { "quick (final)" } else { "non-quick (continues)" };
+    let quick_note = if rule.action == RuleAction::Match {
+        "match (non-terminal)"
+    } else if rule.quick {
+        "quick (final)"
+    } else {
+        "non-quick (continues)"
+    };
     (true, format!("matched, {quick_note}"))
 }
 
