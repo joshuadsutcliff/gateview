@@ -1,0 +1,1 @@
+Gateview v0.5.0 · Local-first firewall policy studio for OPNsense and pfSense · [Source](https://github.com/joshuadsutcliff/gateview) · [Releases](https://github.com/joshuadsutcliff/gateview/releases) · [Changelog](https://github.com/joshuadsutcliff/gateview/blob/main/CHANGELOG.md)
