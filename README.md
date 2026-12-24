@@ -1,15 +1,30 @@
-# Gateview
+<a id="readme-top"></a>
 
-<p align="center">
-  <strong>Local-first Rust firewall analyzer, visual topology studio, policy test runner, and read-only MCP server for homelabs and MSPs.</strong>
-</p>
+<div align="center">
+  <h1>Gateview</h1>
+  <p><strong>Local-first Rust firewall analyzer, visual topology studio, policy test runner, and read-only MCP server for homelabs and MSPs.</strong></p>
 
-<p align="center">
-  <a href="https://github.com/joshuadsutcliff/gateview/releases/latest"><img src="https://img.shields.io/github/v/release/joshuadsutcliff/gateview?label=latest%20release" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Docker-0A84FF" alt="Platforms: macOS, Windows, Linux, Docker">
-  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust 2024"></a>
-</p>
+[![Latest release][release-shield]][release-url]
+[![License][license-shield]][license-url]
+[![Platforms][platforms-shield]][install-anchor]
+[![Rust][rust-shield]][build-anchor]
+
+  <p>
+    <a href="#installation--quick-start"><strong>Download v0.9.0</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="https://joshuasutcliff.com/projects/gateview"><strong>Project Page</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="https://github.com/joshuadsutcliff/gateview/wiki"><strong>Wiki</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="docs/docker-deployment.md"><strong>Docker Guide</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="CHANGELOG.md"><strong>Changelog</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="https://github.com/joshuadsutcliff/gateview/issues/new?template=bug_report.md"><strong>Report Bug</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="https://github.com/joshuadsutcliff/gateview/issues/new?template=feature_request.md"><strong>Request Feature</strong></a>
+  </p>
+</div>
 
 <p align="center">
   <img src="docs/screenshots/topology-dark.png" alt="Gateview visual topology studio showing a 19-zone OPNsense enterprise firewall grouped into collapsible semantic tiers">
@@ -23,30 +38,39 @@
   <sub>Animated tour of Gateview v0.9.0 across Topology, Zone Matrix, Exposure Board, Policy Assertions, Multi-Vendor Tailscale, Fleet Git-Ops, and Geo-IP 3D Globe.</sub>
 </p>
 
-<p align="center">
-  <a href="https://github.com/joshuadsutcliff/gateview/releases/latest"><strong>Download v0.9.0</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://github.com/joshuadsutcliff/gateview/wiki"><strong>Read the Wiki</strong></a>
-  &nbsp;·&nbsp;
-  <a href="docs/docker-deployment.md"><strong>Docker Guide</strong></a>
-  &nbsp;·&nbsp;
-  <a href="CHANGELOG.md"><strong>Changelog</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://joshuasutcliff.com/projects/gateview"><strong>Project Page</strong></a>
-</p>
+<details>
+  <summary><strong>Table of Contents</strong></summary>
+  <ol>
+    <li><a href="#what-gateview-does">What Gateview Does</a></li>
+    <li><a href="#why-use-gateview">Why Use Gateview</a></li>
+    <li><a href="#core-workspace-views-v090">Core Workspace Views</a></li>
+    <li><a href="#read-only-mcp-server-gateview---mcp">Read-Only MCP Server</a></li>
+    <li><a href="#docker-deployment-247-homelab-hosting">Docker Deployment</a></li>
+    <li><a href="#security-architecture">Security Architecture</a></li>
+    <li><a href="#installation--quick-start">Installation &amp; Quick Start</a></li>
+    <li><a href="#configuration">Configuration</a></li>
+    <li><a href="#platform-scope--known-limits">Platform Scope &amp; Known Limits</a></li>
+    <li><a href="#documentation--license">Documentation &amp; License</a></li>
+  </ol>
+</details>
 
 ---
 
-## Why Gateview?
+## What Gateview Does
 
-Firewall administrators and homelabbers audit configs with dozens of VLANs, nested aliases, NAT port forwards, floating rules, and overlay meshes. Built-in router interfaces show flat tables that hide shadowed rules, mask `quick` precedence, and offer no safe way to test firewall changes before deploying them.
+1. **Map firewall topology across 8 formats:** Auto-detect OPNsense, pfSense, UniFi ZBF, MikroTik (`.rsc`), EdgeRouter/VyOS (`config.boot`), Proxmox (`.fw`), `nftables`/`ufw`, and Tailscale (`.hujson`) configs, render zone graphs with traffic weights, and export editable `.drawio` files.
+2. **Simulate packets & zone reachability:** Compute `pf`-accurate source-to-destination matrices across NAT/RDR, floating `quick` rules, and nested aliases, and trace synthetic packets rule by rule.
+3. **Unit-test firewall policy before deploying:** Save plain-English Policy Assertions (`BLOCK IOT -> MGMT:*`), author or reorder rules in What-If Sandbox, and catch `PASS -> FAIL` regressions live.
+4. **Audit security & WAN exposure:** Run Standard Hygiene, Cyber Insurance, CIS, and PCI-DSS checks, review every WAN-reachable path on the Exposure Board, spot dead rules, and preview safe rule merges.
+5. **Track fleet drift & Geo-IP logs:** Poll firewalls on a schedule, diff snapshots, commit secret-stripped configs to Git-Ops, and view filter logs on an offline 2D map or 3D globe.
+6. **Give AI agents read-only visibility (`gateview --mcp`):** Expose 9 read-only MCP tools so coding agents can trace packets and audit rules without touching credentials or live routers.
 
-Gateview compiles to a single portable Rust binary (or a hardened non-root Docker container) with bundled SQLite, pure-Rust TLS (`rustls`), OS CSPRNG (`getrandom`), and an embedded zero-dependency web console.
+## Why Use Gateview
 
-- **8 firewall & policy formats auto-detected:** OPNsense, pfSense, UniFi Zone-Based Firewall, MikroTik RouterOS (`.rsc`), EdgeRouter/VyOS (`config.boot`), Proxmox VE (`.fw`), Linux `nftables`/`ufw`, and Tailscale ACLs/Grants (`.hujson`).
-- **Firewall unit tests (Policy Assertions):** Save plain-English reachability invariants (`BLOCK IOT -> MGMT:*`, `ALLOW IOT -> 10.0.0.2:53/udp`) and run them automatically on upload, sync, and live inside What-If Sandbox.
-- **Read-only `gateview --mcp` server:** Expose 9 strictly read-only JSON-RPC 2.0 tools so Claude, Codex, or Antigravity can trace packets, audit findings, and inspect exposure boards without guessing or touching live credentials.
-- **Local-first & fail-closed security:** Binds to `127.0.0.1:8787` by default with zero telemetry and zero CDN requests. Non-loopback binds (`0.0.0.0:8787` in Docker or Tailscale) fail closed unless `GATEVIEW_AUTH_TOKEN` or `GATEVIEW_TRUST_PROXY_USER_HEADER` is configured.
+- **See what flat router tables hide:** Built-in firewall screens mask shadowed rules, `quick` precedence, and cross-VLAN exposure. Gateview makes them visible in seconds.
+- **One binary, zero cloud dependency:** Compiles to a single portable Rust binary or non-root Docker container with bundled SQLite, pure-Rust TLS (`rustls`), and an embedded web console.
+- **Fail-closed local security:** Binds to `127.0.0.1:8787` with zero telemetry and zero CDN requests. Non-loopback binds refuse startup unless token or trusted proxy auth is configured.
+- **Safe by default:** Live OPNsense rule push returns `HTTP 403` unless explicitly enabled with `GATEVIEW_ENABLE_LIVE_PUSH=1`, while dry-run plans and lossless XML export stay safe to test offline.
 
 ---
 
@@ -216,3 +240,15 @@ cargo run --release -p gateview-server
 See the [Gateview Wiki](https://github.com/joshuadsutcliff/gateview/wiki) and [docs/docker-deployment.md](docs/docker-deployment.md) for complete guides.
 
 MIT. See [LICENSE](LICENSE).
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[release-shield]: https://img.shields.io/github/v/release/joshuadsutcliff/gateview?label=latest%20release
+[release-url]: https://github.com/joshuadsutcliff/gateview/releases/latest
+[license-shield]: https://img.shields.io/badge/license-MIT-green
+[license-url]: LICENSE
+[platforms-shield]: https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Docker-0A84FF
+[install-anchor]: #installation--quick-start
+[rust-shield]: https://img.shields.io/badge/rust-edition%202024-orange
+[build-anchor]: #build-from-source
