@@ -2,7 +2,7 @@
 
 <div align="center">
   <h1>Gateview</h1>
-  <p><strong>Local-first Rust firewall analyzer, visual topology studio, policy test runner, and read-only MCP server for homelabs and MSPs.</strong></p>
+  <p><strong>A local-first firewall analyzer, visual topology studio, and policy tester for homelabs and MSPs.</strong></p>
 
 [![Latest release][release-shield]][release-url]
 [![License][license-shield]][license-url]
@@ -58,19 +58,30 @@
 
 ## What Gateview Does
 
-1. **Map firewall topology across 8 formats:** Auto-detect OPNsense, pfSense, UniFi ZBF, MikroTik (`.rsc`), EdgeRouter/VyOS (`config.boot`), Proxmox (`.fw`), `nftables`/`ufw`, and Tailscale (`.hujson`) configs, render zone graphs with traffic weights, and export editable `.drawio` files.
-2. **Simulate packets & zone reachability:** Compute `pf`-accurate source-to-destination matrices across NAT/RDR, floating `quick` rules, and nested aliases, and trace synthetic packets rule by rule.
-3. **Unit-test firewall policy before deploying:** Save plain-English Policy Assertions (`BLOCK IOT -> MGMT:*`), author or reorder rules in What-If Sandbox, and catch `PASS -> FAIL` regressions live.
-4. **Audit security & WAN exposure:** Run Standard Hygiene, Cyber Insurance, CIS, and PCI-DSS checks, review every WAN-reachable path on the Exposure Board, spot dead rules, and preview safe rule merges.
-5. **Track fleet drift & Geo-IP logs:** Poll firewalls on a schedule, diff snapshots, commit secret-stripped configs to Git-Ops, and view filter logs on an offline 2D map or 3D globe.
-6. **Give AI agents read-only visibility (`gateview --mcp`):** Expose 9 read-only MCP tools so coding agents can trace packets and audit rules without touching credentials or live routers.
+- **Maps your firewall visually:** Turns flat rule tables into an interactive, exportable network graph.
+- **Traces packets before deploying:** Shows which rule allows or blocks traffic across VLANs and NAT.
+- **Tests rules in a sandbox:** Runs plain-English policy assertions to catch broken rules before changes.
+- **Audits security exposure:** Highlights WAN-facing ports, shadowed rules, dead rules, and compliance gaps.
+- **Tracks changes over time:** Snapshots configs, diffs rule changes, and commits scrubbed backups to Git.
+- **Gives AI agents safe access:** Exposes a read-only MCP server without touching credentials or routers.
+
+### Supported Firewall Formats
+
+- OPNsense (`config.xml`)
+- pfSense (`config.xml`)
+- UniFi Zone-Based Firewall
+- MikroTik RouterOS
+- EdgeRouter and VyOS
+- Proxmox VE Firewall
+- Linux `nftables` and `ufw`
+- Tailscale ACLs and Grants
 
 ## Why Use Gateview
 
-- **See what flat router tables hide:** Built-in firewall screens mask shadowed rules, `quick` precedence, and cross-VLAN exposure. Gateview makes them visible in seconds.
-- **One binary, zero cloud dependency:** Compiles to a single portable Rust binary or non-root Docker container with bundled SQLite, pure-Rust TLS (`rustls`), and an embedded web console.
-- **Fail-closed local security:** Binds to `127.0.0.1:8787` with zero telemetry and zero CDN requests. Non-loopback binds refuse startup unless token or trusted proxy auth is configured.
-- **Safe by default:** Live OPNsense rule push returns `HTTP 403` unless explicitly enabled with `GATEVIEW_ENABLE_LIVE_PUSH=1`, while dry-run plans and lossless XML export stay safe to test offline.
+- **Exposes hidden rule bugs:** Built-in router tables hide shadowed rules, quick precedence, and cross-VLAN leaks.
+- **Single binary, zero cloud:** Ships as one portable executable or non-root Docker container.
+- **Fail-closed security:** Binds to localhost by default and refuses network exposure without authentication.
+- **Read-only by default:** Blocks live firewall writes unless you explicitly opt in.
 
 ---
 
